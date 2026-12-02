@@ -165,7 +165,9 @@ pub struct RouteInfo {
 #[derive(Debug, Default)]
 pub struct RouteTable {
     routes: Vec<RouteInfo>,
-    handlers: HashMap<HandlerId, Vec<usize>>,
+    /// The types of each route's handler arguments, in the order of `routes`.
+    pub(crate) arguments: Vec<Vec<std::any::TypeId>>,
+    pub(crate) handlers: HashMap<HandlerId, Vec<usize>>,
 }
 
 impl RouteTable {
@@ -221,6 +223,7 @@ impl RouteTable {
             self.handlers.entry(handler).or_default().push(self.routes.len());
         }
         self.routes.push(info);
+        self.arguments.push(route.arguments.clone());
     }
 
     #[cfg(feature = "minijinja")]

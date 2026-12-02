@@ -417,6 +417,16 @@ macro_rules! single {
             relation: &'static str,
         }
 
+        // A loaded relation serializes as its model, which `wayfinder:generate` writes as an
+        // optional field of the parent...
+        crate::__wayfinder! {
+            impl<T: crate::wayfinder::TypeScript> crate::wayfinder::TypeScript for $name<T> {
+                fn typescript(types: &mut crate::wayfinder::Types) -> String {
+                    T::typescript(types)
+                }
+            }
+        }
+
         impl<T> $name<T> {
             #[doc(hidden)]
             #[must_use]
@@ -628,6 +638,16 @@ macro_rules! list {
             models: Option<Vec<list!(@item T $($join)?)>>,
             aggregates: Aggregates,
             relation: &'static str,
+        }
+
+        crate::__wayfinder! {
+            impl<T: crate::wayfinder::TypeScript $(, $join: JoinItem<T> + 'static)?> crate::wayfinder::TypeScript
+                for $name<T $(, $join)?>
+            {
+                fn typescript(types: &mut crate::wayfinder::Types) -> String {
+                    format!("{}[]", crate::wayfinder::__private::grouped(T::typescript(types)))
+                }
+            }
         }
 
         impl<T $(, $join: JoinItem<T>)?> $name<T $(, $join)?> {
