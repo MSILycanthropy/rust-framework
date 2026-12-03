@@ -388,6 +388,7 @@ impl Router {
             uri: join(&self.attributes.prefix, uri),
             domain: self.attributes.domain.clone(),
             group: None,
+            application: None,
             middleware: self.attributes.middleware.clone(),
             head: self.attributes.head.clone(),
             excluded: self.attributes.excluded.clone(),
@@ -540,6 +541,9 @@ pub struct Route {
     pub(crate) uri: String,
     pub(crate) domain: Option<String>,
     pub(crate) group: Option<Group>,
+    /// The application's crate, such as `app`, when one of its route files registered the route,
+    /// for `wayfinder:generate`.
+    pub(crate) application: Option<&'static str>,
     pub(crate) middleware: MiddlewareGroup,
     pub(crate) head: Head,
     pub(crate) excluded: Vec<TypeId>,
