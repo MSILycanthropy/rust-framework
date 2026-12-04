@@ -29,6 +29,9 @@ pub struct Options {
     /// The fields marked `#[wayfinder(ignore)]`, which an attribute macro took off its item with
     /// [`take`].
     pub ignored: Vec<Ident>,
+    /// The fields marked `#[wayfinder(type = "..")]`, with their TypeScript, which an attribute
+    /// macro took off its item with [`take`].
+    pub overrides: Vec<(Ident, String)>,
 }
 
 /// Take the `#[wayfinder(..)]` attributes off a struct and its fields, as an attribute macro must
@@ -36,31 +39,61 @@ pub struct Options {
 ///
 /// # Errors
 ///
-/// Fails for a field's `#[wayfinder(..)]` that isn't `ignore`.
+/// Fails for a field's `#[wayfinder(..)]` that isn't `ignore` or `type = ".."`, and for a
+/// `#[cfg_attr(.., serde(..))]`, whose Serde attributes an attribute macro can't see.
 pub fn take(item: &mut ItemStruct) -> syn::Result<Options> {
     let wayfinder = |attr: &Attribute| attr.path().is_ident("wayfinder");
+    no_conditional_serde(&item.attrs)?;
     let mut options = Options {
         attrs: item.attrs.iter().filter(|attr| wayfinder(attr)).cloned().collect(),
         ..Options::default()
     };
     item.attrs.retain(|attr| !wayfinder(attr));
     for field in &mut item.fields {
-        if Wayfinder::of(&field.attrs, false)?.ignore
-            && let Some(ident) = &field.ident
-        {
-            options.ignored.push(ident.clone());
+        no_conditional_serde(&field.attrs)?;
+        let attribute = Wayfinder::of(&field.attrs, false)?;
+        if let Some(ident) = &field.ident {
+            if attribute.ignore {
+                options.ignored.push(ident.clone());
+            }
+            if let Some(ty) = attribute.ty {
+                options.overrides.push((ident.clone(), ty));
+            }
         }
         field.attrs.retain(|attr| !wayfinder(attr));
     }
     Ok(options)
 }
 
+/// An attribute macro reads the attributes as written, before `cfg_attr` is resolved, so it would
+/// describe JSON that a `#[cfg_attr(.., serde(..))]` changes as if it didn't.
+fn no_conditional_serde(attrs: &[Attribute]) -> syn::Result<()> {
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg_attr")) {
+        let mentions_serde = attr.meta.require_list().is_ok_and(|list| {
+            list.tokens
+                .clone()
+                .into_iter()
+                .any(|token| matches!(&token, proc_macro2::TokenTree::Ident(ident) if ident == "serde"))
+        });
+        if mentions_serde {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[cfg_attr(.., serde(..))]` changes the JSON only in some builds, which this macro can't see: \
+                 write the `#[serde(..)]` attribute without `cfg_attr`",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a `#[wayfinder(..)]` attribute says: `rename = ".."` gives a type another name in
-/// TypeScript, and `ignore` leaves a type, a field, or a variant out.
+/// TypeScript, `ignore` leaves a type, a field, or a variant out, and `type = ".."` describes a
+/// field as the TypeScript it holds.
 #[derive(Default)]
 struct Wayfinder {
     rename: Option<String>,
     ignore: bool,
+    ty: Option<String>,
 }
 
 impl Wayfinder {
@@ -74,11 +107,15 @@ impl Wayfinder {
                     wayfinder.ignore = true;
                     return Ok(());
                 }
+                if meta.path.is_ident("type") && !of_type {
+                    wayfinder.ty = Some(meta.value()?.parse::<LitStr>()?.value());
+                    return Ok(());
+                }
                 if !meta.path.is_ident("rename") {
                     return Err(meta.error(if of_type {
                         "`wayfinder` takes `rename = \"..\"` or `ignore`"
                     } else {
-                        "`wayfinder` takes `ignore` on a field or variant"
+                        "`wayfinder` takes `ignore` or `type = \"..\"` on a field or variant"
                     }));
                 }
                 if !of_type {
@@ -104,7 +141,9 @@ impl Wayfinder {
 /// `impl TypeScript` for the type, wrapped in `::laravel::__wayfinder!` so that it expands only
 /// when the application enables the `wayfinder` feature. A type without generics is declared under
 /// its module path and listed for `wayfinder:generate`, whether or not a route uses it, unless it's
-/// marked `#[wayfinder(ignore)]`.
+/// marked `#[wayfinder(ignore)]`. A generic struct or enum is declared once with its type
+/// parameters, such as `Page<T>`, unless its parameters have bounds, which a stand-in can't meet;
+/// then its body is written out where it's used.
 pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream> {
     let container = Serde::of(&input.attrs, options.input)?;
     let name = &input.ident;
@@ -123,41 +162,115 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
         .push(parse_quote!(Self: 'static));
     let (implementation, types, constraints) = generics.split_for_impl();
 
-    let (body, fields) = match &input.data {
-        Data::Struct(data) => match &data.fields {
-            Fields::Named(_) if container.transparent => (transparent(&data.fields), None),
-            Fields::Named(named) => {
-                let tag = container.tag.as_ref().map(|tag| {
-                    (
-                        tag.clone(),
-                        container.rename.clone().unwrap_or_else(|| name.to_string()),
-                    )
-                });
-                let shape = shape(named.named.iter(), &container, options, tag.as_ref())?;
-                let object = quote! {{
-                    let (__fields, __flattened) = #shape;
-                    ::laravel::wayfinder::__private::object(&__fields, &__flattened)
-                }};
-                let fields = quote! {{
-                    let (__fields, __flattened) = #shape;
-                    __flattened.is_empty().then_some(__fields)
-                }};
-                (object, Some(fields))
-            }
-            Fields::Unnamed(_) | Fields::Unit => (transparent(&data.fields), None),
-        },
-        Data::Enum(data) => (enumeration(data, &container, options)?, None),
-        Data::Union(_) => return Err(syn::Error::new_spanned(name, "`Wayfinder` doesn't support unions")),
+    // `#[serde(into = "..")]` and `#[serde(from = "..")]` send or read another type in its place...
+    let proxy = if options.input {
+        container.from.as_ref()
+    } else {
+        container.into.as_ref()
+    };
+    let (body, fields) = if let Some(proxy) = proxy {
+        (describe(proxy), None)
+    } else {
+        match &input.data {
+            Data::Struct(data) => match &data.fields {
+                Fields::Named(_) if container.transparent => (transparent(&data.fields, name, options, true)?, None),
+                Fields::Named(named) => {
+                    let tag = container.tag.as_ref().map(|tag| {
+                        (
+                            tag.clone(),
+                            container.rename.clone().unwrap_or_else(|| name.to_string()),
+                        )
+                    });
+                    let shape = shape(named.named.iter(), &container, options, tag.as_ref())?;
+                    let object = quote! {{
+                        let (__fields, __flattened) = #shape;
+                        ::laravel::wayfinder::__private::object(&__fields, &__flattened)
+                    }};
+                    let fields = quote! {{
+                        let (__fields, __flattened) = #shape;
+                        __flattened.is_empty().then_some(__fields)
+                    }};
+                    (object, Some(fields))
+                }
+                Fields::Unnamed(_) | Fields::Unit => {
+                    (transparent(&data.fields, name, options, container.transparent)?, None)
+                }
+            },
+            Data::Enum(data) => (enumeration(data, &container, options)?, None),
+            Data::Union(_) => return Err(syn::Error::new_spanned(name, "`Wayfinder` doesn't support unions")),
+        }
     };
 
     let wayfinder = Wayfinder::of(input.attrs.iter().chain(&options.attrs), true)?;
     let name_text = wayfinder.rename.unwrap_or_else(|| name.unraw().to_string());
+    let path = quote!(::core::concat!(::core::module_path!(), "::", #name_text));
+    // Only a struct with named fields or an enum is worth a name of its own, and only when a
+    // stand-in can take the place of each type parameter...
+    let declared_generic = generic
+        && proxy.is_none()
+        && match &input.data {
+            Data::Struct(data) => matches!(data.fields, Fields::Named(_)) && !container.transparent,
+            Data::Enum(_) => true,
+            Data::Union(_) => false,
+        }
+        && input.generics.where_clause.is_none()
+        && input.generics.params.iter().all(|param| match param {
+            GenericParam::Type(param) => param.bounds.is_empty() && param.default.is_none(),
+            _ => false,
+        });
+    let mut body_fn = None;
     // An ignored type isn't declared, so the types that refer to it have `unknown` in its place...
+    let unit = proxy.is_none() && matches!(&input.data, Data::Struct(data) if matches!(data.fields, Fields::Unit));
     let typescript = if wayfinder.ignore {
         quote!(::std::string::String::from("unknown"))
+    } else if unit {
+        // A unit struct is `null`, which a name would only hide, as from the tag of an
+        // internally tagged variant that holds it...
+        quote!(::std::string::String::from("null"))
+    } else if declared_generic {
+        let params: Vec<&Ident> = input
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                GenericParam::Type(param) => Some(&param.ident),
+                _ => None,
+            })
+            .collect();
+        let stand_ins: Vec<Ident> = params
+            .iter()
+            .map(|param| quote::format_ident!("__WayfinderParam{}", param.unraw()))
+            .collect();
+        let texts: Vec<String> = params.iter().map(|param| param.unraw().to_string()).collect();
+        body_fn = Some(quote! {
+            fn __body(__types: &mut ::laravel::wayfinder::Types) -> ::std::string::String {
+                #[allow(unused_imports)]
+                use ::laravel::wayfinder::__private::{Typed as _, Untyped as _};
+                #body
+            }
+        });
+        quote! {
+            #(
+                struct #stand_ins;
+                impl ::laravel::wayfinder::TypeScript for #stand_ins {
+                    fn typescript(_: &mut ::laravel::wayfinder::Types) -> ::std::string::String {
+                        ::std::string::String::from(#texts)
+                    }
+                }
+            )*
+            let __args = ::std::vec![#(<#params as ::laravel::wayfinder::TypeScript>::typescript(__types)),*];
+            __types.declare_generic::<#name<#(#stand_ins),*>>(
+                #path,
+                #docs,
+                &[#(#texts),*],
+                &__args,
+                <#name<#(#stand_ins),*> as ::laravel::wayfinder::TypeScript>::__body,
+            )
+        }
     } else if generic {
-        quote!(#body)
+        quote!(__types.__inline::<Self>(|__types| #body))
     } else if let Data::Enum(data) = &input.data
+        && proxy.is_none()
         && unit_enum(data, &container)
     {
         let variants = data
@@ -173,11 +286,11 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
                 quote!((#ident, ::laravel::wayfinder::__private::literal(#json)))
             });
         quote! {
-            __types.declare_enum::<Self>(::core::concat!(::core::module_path!(), "::", #name_text), #docs, &[#(#variants),*])
+            __types.declare_enum::<Self>(#path, #docs, &[#(#variants),*])
         }
     } else {
         quote! {
-            __types.declare::<Self>(::core::concat!(::core::module_path!(), "::", #name_text), #docs, |__types| #body)
+            __types.declare::<Self>(#path, #docs, |__types| #body)
         }
     };
     let fields = fields.map(|fields| {
@@ -189,7 +302,7 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
             }
         }
     });
-    let declared = (!generic && !wayfinder.ignore).then(|| {
+    let declared = (!generic && !wayfinder.ignore && !unit).then(|| {
         quote! {
             ::laravel::__inventory::submit! {
                 ::laravel::wayfinder::__Declared {
@@ -210,6 +323,7 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
                 }
 
                 #fields
+                #body_fn
             }
 
             #declared
@@ -218,15 +332,30 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
     })
 }
 
-/// A tuple struct is its field, as Serde writes a newtype, or a tuple of its fields, and a unit
-/// struct is `null`.
-fn transparent(fields: &Fields) -> TokenStream {
-    let types: Vec<TokenStream> = fields.iter().map(|field| describe(&field.ty)).collect();
-    match types.as_slice() {
-        [] => quote!(::std::string::String::from("null")),
-        [only] => only.clone(),
-        types => quote!(::std::format!("[{}]", [#(#types),*].join(", "))),
+/// A tuple struct is its field, as Serde writes a newtype, or a tuple of the fields it doesn't
+/// skip, and a unit struct is `null`. A transparent struct is the one field it doesn't skip.
+fn transparent(fields: &Fields, name: &Ident, options: &Options, transparent: bool) -> syn::Result<TokenStream> {
+    let newtype = fields.len() == 1;
+    let mut types = Vec::new();
+    for field in fields {
+        let serde = Serde::of(&field.attrs, options.input)?;
+        if !newtype && serde.skip {
+            continue;
+        }
+        let wayfinder = Wayfinder::of(&field.attrs, false)?;
+        types.push(match wayfinder.ty {
+            Some(ty) => quote!(::std::string::String::from(#ty)),
+            None => describe(&field.ty),
+        });
     }
+    // A newtype named after an ID, such as `UserId(i64)`, is a key...
+    let key = name.unraw().to_string().ends_with("Id");
+    Ok(match types.as_slice() {
+        [] => quote!(::std::string::String::from("null")),
+        [only] if key => quote!(__types.__keys(|__types| #only)),
+        [only] if newtype || transparent => only.clone(),
+        types => quote!(::std::format!("[{}]", [#(#types),*].join(", "))),
+    })
 }
 
 /// The TypeScript of a field's type, or `unknown` when it doesn't implement `TypeScript`.
@@ -234,8 +363,13 @@ fn describe(ty: &Type) -> TokenStream {
     quote!((&::laravel::wayfinder::__private::Probe::<#ty>::new()).__typescript(__types))
 }
 
-/// An expression for the fields of a struct with named fields, or a struct variant, and the
-/// types of its flattened fields: `(Vec<__Field>, Vec<String>)`.
+/// Whether a field holds a key, such as `id` or `user_id`, whose 64-bit integers stay below 2^53.
+fn is_key(rust: &str) -> bool {
+    rust == "id" || rust.ends_with("_id")
+}
+
+/// An expression for the fields of a struct with named fields, or a struct variant, and what its
+/// flattened fields add: `(Vec<__Field>, Vec<__Flatten>)`.
 fn shape<'a>(
     fields: impl Iterator<Item = &'a syn::Field>,
     container: &Serde,
@@ -260,19 +394,48 @@ fn shape<'a>(
         let ty = &field.ty;
         let rust = ident.unraw().to_string();
         let docs = docs(&field.attrs);
+        let wayfinder = Wayfinder::of(&field.attrs, false)?;
 
-        if options.ignored.contains(ident) || Wayfinder::of(&field.attrs, false)?.ignore {
+        if options.ignored.contains(ident) || wayfinder.ignore {
             continue;
         }
+        let overridden = wayfinder.ty.or_else(|| {
+            options
+                .overrides
+                .iter()
+                .find(|(overridden, _)| overridden == ident)
+                .map(|(_, ty)| ty.clone())
+        });
         if options.relations.contains(ident) {
-            let described = describe(ty);
+            // A relation is written as entries of its model's map: the loaded value under the
+            // field's name, and what `with_count` and `with_exists` computed beside it, each named
+            // with the model's `rename_all`...
+            let rule = container.rename_all.as_deref();
+            let name = rename(&rust, rule, Case::Field);
+            let count = rename(&format!("{rust}_count"), rule, Case::Field);
+            let exists = rename(&format!("{rust}_exists"), rule, Case::Field);
+            let described = overridden.map_or_else(|| describe(ty), |ty| quote!(::std::string::String::from(#ty)));
             pushes.push(quote! {
                 __fields.push(::laravel::wayfinder::__Field {
                     rust: ::std::string::String::from(#rust),
-                    name: ::std::string::String::from(#rust),
+                    name: ::std::string::String::from(#name),
                     ty: #described,
                     optional: true,
                     docs: ::std::string::String::from(#docs),
+                });
+                __fields.push(::laravel::wayfinder::__Field {
+                    rust: ::std::string::String::new(),
+                    name: ::std::string::String::from(#count),
+                    ty: ::std::string::String::from("number"),
+                    optional: true,
+                    docs: ::std::string::String::from("The number of related rows, after `with_count` or `load_count`."),
+                });
+                __fields.push(::laravel::wayfinder::__Field {
+                    rust: ::std::string::String::new(),
+                    name: ::std::string::String::from(#exists),
+                    ty: ::std::string::String::from("boolean"),
+                    optional: true,
+                    docs: ::std::string::String::from("Whether there are related rows, after `with_exists` or `load_exists`."),
                 });
             });
             continue;
@@ -283,12 +446,14 @@ fn shape<'a>(
             continue;
         }
         if serde.flatten {
-            let described = describe(ty);
+            let flattened = match &overridden {
+                Some(ty) => quote!(::laravel::wayfinder::__Flatten::Type(::std::string::String::from(#ty))),
+                None => quote!((&::laravel::wayfinder::__private::Probe::<#ty>::new()).__flatten(__types)),
+            };
             pushes.push(quote! {
-                let __flattened_ty = #described;
-                match (&::laravel::wayfinder::__private::Probe::<#ty>::new()).__fields(__types) {
-                    ::core::option::Option::Some(__inner) => __fields.extend(__inner),
-                    ::core::option::Option::None => __flattened.push(__flattened_ty),
+                match #flattened {
+                    ::laravel::wayfinder::__Flatten::Fields(__inner) => __fields.extend(__inner),
+                    __other => __flattened.push(__other),
                 }
             });
             continue;
@@ -301,10 +466,13 @@ fn shape<'a>(
         let optional = sometimes_inner(ty).is_some()
             || serde.skip_if
             || (options.input && (serde.default || container.default || option_inner(ty).is_some()));
-        let described = if serde.custom {
-            quote!(::std::string::String::from(
-                "unknown /* serialized with a custom function */"
-            ))
+        let described = if let Some(overridden) = overridden {
+            quote!(::std::string::String::from(#overridden))
+        } else if serde.custom {
+            quote!(::laravel::wayfinder::__private::custom(__types, #rust))
+        } else if is_key(&rust) {
+            let described = describe(ty);
+            quote!(__types.__keys(|__types| #described))
         } else {
             describe(ty)
         };
@@ -322,7 +490,7 @@ fn shape<'a>(
     Ok(quote! {{
         let mut __fields: ::std::vec::Vec<::laravel::wayfinder::__Field> = ::std::vec::Vec::new();
         #[allow(unused_mut)]
-        let mut __flattened: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
+        let mut __flattened: ::std::vec::Vec<::laravel::wayfinder::__Flatten> = ::std::vec::Vec::new();
         #(#pushes)*
         (__fields, __flattened)
     }})
@@ -332,10 +500,10 @@ fn shape<'a>(
 fn unit_enum(data: &DataEnum, container: &Serde) -> bool {
     container.tag.is_none()
         && !container.untagged
-        && data
-            .variants
-            .iter()
-            .all(|variant| matches!(variant.fields, Fields::Unit))
+        && data.variants.iter().all(|variant| {
+            matches!(variant.fields, Fields::Unit)
+                && !Serde::of(&variant.attrs, false).is_ok_and(|serde| serde.untagged)
+        })
 }
 
 fn variant_name(variant: &syn::Variant, container: &Serde, input: bool) -> String {
@@ -361,12 +529,15 @@ fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Re
         }
         let name = variant_name(variant, container, options.input);
         let literal = quote!(::laravel::wayfinder::__private::literal(#name));
+        // A variant's own `rename_all` names its fields, and else the enum's `rename_all_fields`...
         let inner_container = Serde {
-            rename_all: serde.rename_all.clone(),
+            rename_all: serde.rename_all.clone().or_else(|| container.rename_all_fields.clone()),
             ..Serde::default()
         };
+        // An untagged variant of a tagged enum is written as its content alone...
+        let untagged = container.untagged || serde.untagged;
         // An internally tagged struct variant has its tag as its first field...
-        let tag_field = match (&container.tag, &container.content, container.untagged) {
+        let tag_field = match (&container.tag, &container.content, untagged) {
             (Some(tag), None, false) => Some((tag.clone(), name.clone())),
             _ => None,
         };
@@ -387,22 +558,30 @@ fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Re
                     ::laravel::wayfinder::__private::object(&__fields, &__flattened)
                 }})
             }
-            Fields::Unnamed(_) => Some(transparent(&variant.fields)),
+            Fields::Unnamed(_) => Some(transparent(&variant.fields, &variant.ident, options, false)?),
         };
 
-        let described = match (&container.tag, &container.content, container.untagged, content) {
+        let described = match (&container.tag, &container.content, untagged, content) {
             (_, _, true, None) => quote!(::std::string::String::from("null")),
             (_, _, true, Some(content)) => content,
             (None, _, false, None) => literal,
             (None, _, false, Some(content)) => {
                 quote!(::std::format!("{{ {}: {} }}", ::laravel::wayfinder::__private::key(#name), #content))
             }
-            (Some(tag), _, false, None) => quote!(::std::format!("{{ {}: {} }}", #tag, #literal)),
+            (Some(tag), _, false, None) => {
+                quote!(::std::format!("{{ {}: {} }}", ::laravel::wayfinder::__private::key(#tag), #literal))
+            }
             (Some(tag), Some(content_key), false, Some(content)) => quote! {
-                ::std::format!("{{ {}: {}; {}: {} }}", #tag, #literal, #content_key, #content)
+                ::std::format!(
+                    "{{ {}: {}; {}: {} }}",
+                    ::laravel::wayfinder::__private::key(#tag),
+                    #literal,
+                    ::laravel::wayfinder::__private::key(#content_key),
+                    #content,
+                )
             },
             (Some(tag), None, false, Some(content)) => {
-                quote!(::std::format!("{{ {}: {} }} & {}", #tag, #literal, #content))
+                quote!(::laravel::wayfinder::__private::tagged(#tag, &#literal, &#content))
             }
         };
         variants.push(described);
@@ -416,6 +595,7 @@ fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Re
 struct Serde {
     rename: Option<String>,
     rename_all: Option<String>,
+    rename_all_fields: Option<String>,
     tag: Option<String>,
     content: Option<String>,
     untagged: bool,
@@ -426,11 +606,16 @@ struct Serde {
     flatten: bool,
     /// `with`, `serialize_with`, or `deserialize_with`, whose JSON only the function knows.
     custom: bool,
+    /// `into = ".."`: the type Serde serializes in this one's place.
+    into: Option<Type>,
+    /// `from = ".."` or `try_from = ".."`: the type Serde deserializes in this one's place.
+    from: Option<Type>,
 }
 
 impl Serde {
     /// Read the `#[serde(..)]` attributes, for the direction that `input` chooses: what Serde
-    /// deserializes, or what it serializes.
+    /// deserializes, or what it serializes. An attribute that would change the JSON in a way
+    /// this doesn't follow is an error, so the TypeScript never quietly differs from the JSON.
     fn of(attrs: &[Attribute], input: bool) -> syn::Result<Self> {
         let mut serde = Self::default();
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
@@ -439,14 +624,15 @@ impl Serde {
                 match key.as_str() {
                     "rename" => serde.rename = directional(&meta, input)?,
                     "rename_all" => serde.rename_all = directional(&meta, input)?,
+                    "rename_all_fields" => serde.rename_all_fields = directional(&meta, input)?,
                     "tag" => serde.tag = Some(meta.value()?.parse::<LitStr>()?.value()),
                     "content" => serde.content = Some(meta.value()?.parse::<LitStr>()?.value()),
                     "untagged" => serde.untagged = true,
                     "transparent" => serde.transparent = true,
                     "flatten" => serde.flatten = true,
                     "skip" => serde.skip = true,
-                    "skip_serializing" if !input => serde.skip = true,
-                    "skip_deserializing" if input => serde.skip = true,
+                    "skip_serializing" => serde.skip |= !input,
+                    "skip_deserializing" => serde.skip |= input,
                     "skip_serializing_if" => {
                         meta.value()?.parse::<LitStr>()?;
                         serde.skip_if = !input;
@@ -466,7 +652,24 @@ impl Serde {
                         meta.value()?.parse::<LitStr>()?;
                         serde.custom |= direction == input;
                     }
-                    _ => skip(&meta)?,
+                    "into" => serde.into = Some(meta.value()?.parse::<LitStr>()?.parse::<Type>()?),
+                    "from" | "try_from" => serde.from = Some(meta.value()?.parse::<LitStr>()?.parse::<Type>()?),
+                    // These don't change the JSON's shape...
+                    "alias"
+                    | "bound"
+                    | "crate"
+                    | "deny_unknown_fields"
+                    | "expecting"
+                    | "borrow"
+                    | "other"
+                    | "remote"
+                    | "getter" => skip(&meta)?,
+                    _ => {
+                        return Err(meta.error(format!(
+                            "Wayfinder doesn't know how `#[serde({key})]` changes the JSON, so it can't describe it: \
+                             mark the type `#[wayfinder(ignore)]` and implement `TypeScript` for it yourself"
+                        )));
+                    }
                 }
                 Ok(())
             })?;
@@ -609,5 +812,49 @@ mod tests {
         ] {
             assert_eq!(rename(name, Some(rule), case), expected, "{name} {rule}");
         }
+    }
+
+    #[test]
+    fn a_serde_attribute_that_changes_the_shape_unknown_to_wayfinder_is_an_error() {
+        let input: DeriveInput = parse_quote! {
+            #[serde(variant_identifier)]
+            enum Field { Name }
+        };
+        let error = expand(&input, &Options::default()).expect_err("an unknown key fails");
+        assert!(
+            error
+                .to_string()
+                .contains("doesn't know how `#[serde(variant_identifier)]` changes the JSON"),
+            "{error}"
+        );
+
+        // Keys that don't change the shape are fine...
+        let input: DeriveInput = parse_quote! {
+            #[serde(deny_unknown_fields, bound = "")]
+            struct Post { #[serde(alias = "headline")] title: String }
+        };
+        assert!(expand(&input, &Options::default()).is_ok());
+    }
+
+    #[test]
+    fn a_conditional_serde_attribute_is_an_error_for_attribute_macros() {
+        let mut item: ItemStruct = parse_quote! {
+            struct Post {
+                #[cfg_attr(feature = "api", serde(rename = "headline"))]
+                title: String,
+            }
+        };
+        let Err(error) = take(&mut item) else {
+            panic!("`cfg_attr(.., serde(..))` fails")
+        };
+        assert!(error.to_string().contains("`#[cfg_attr(.., serde(..))]`"), "{error}");
+
+        let mut item: ItemStruct = parse_quote! {
+            struct Post {
+                #[cfg_attr(test, derive(Debug))]
+                title: String,
+            }
+        };
+        assert!(take(&mut item).is_ok());
     }
 }

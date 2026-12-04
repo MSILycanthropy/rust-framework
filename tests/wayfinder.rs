@@ -146,13 +146,21 @@ export type Post = {
     body: string | null;
     status: PostStatus;
     user?: User;
+    /**
+     * The number of related rows, after `with_count` or `load_count`.
+     */
+    user_count?: number;
+    /**
+     * Whether there are related rows, after `with_exists` or `load_exists`.
+     */
+    user_exists?: boolean;
 };"#
         ),
         "{models}"
     );
     assert!(
         models.contains(
-            "export type User = {\n    id: number;\n    name: string;\n    emailVerifiedAt: string | null;\n    posts?: Post[];\n};"
+            "export type User = {\n    id: number;\n    name: string;\n    emailVerifiedAt: string | null;\n    posts?: Post[];\n"
         ),
         "{models}"
     );
@@ -421,4 +429,477 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         .assert_failed()
         .assert_error_output_contains("didn't write it");
     assert_eq!(read("index.ts"), "export {};");
+}
+
+/// Handlers whose signatures are read where they're defined, as `handlers!` registers them.
+mod api {
+    use laravel::axum::extract::FromRequestParts;
+    use laravel::axum::http::request::Parts;
+    use laravel::http::{Json, Query};
+    use laravel::pagination::Paginator;
+    use laravel::routing::Params;
+    use laravel::session::Session;
+    use laravel::validation::ValidRequest;
+
+    use crate::http::{NewPost, PostFilters};
+    use crate::models::Post;
+
+    pub async fn index(
+        _filters: Result<Query<PostFilters>, laravel::Error>,
+        _session: Session,
+    ) -> Result<Json<Paginator<Post>>, laravel::Error> {
+        Err(laravel::Error::msg("unreachable"))
+    }
+
+    pub async fn between(Params(_range): Params<(u64, u64)>) -> &'static str {
+        ""
+    }
+
+    pub async fn store(_input: ValidRequest<NewPost>) -> (laravel::http::StatusCode, Json<Post>) {
+        unreachable!()
+    }
+
+    /// An extractor of the application's own, which doesn't say what it reads.
+    pub struct Tenant;
+
+    impl<S: Send + Sync> FromRequestParts<S> for Tenant {
+        type Rejection = laravel::Error;
+
+        async fn from_request_parts(_: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+            Ok(Self)
+        }
+    }
+
+    pub async fn tenant(_tenant: Tenant) -> laravel::http::Response {
+        unreachable!()
+    }
+
+    #[allow(clippy::extra_unused_type_parameters)]
+    pub async fn generic<T: 'static>() -> &'static str {
+        ""
+    }
+
+    /// Not a handler, but `handlers!` registers every async function it can name, so its registration must still
+    /// compile.
+    #[allow(dead_code)]
+    pub async fn helper(_name: &str, _count: &mut u32) -> usize {
+        0
+    }
+
+    laravel::wayfinder::__site!(crate::api::index);
+    laravel::wayfinder::__site!(crate::api::between);
+    laravel::wayfinder::__site!(crate::api::store);
+    // A handler registered twice is described once...
+    laravel::wayfinder::__site!(crate::api::store);
+    laravel::wayfinder::__site!(crate::api::tenant);
+    laravel::wayfinder::__site!(crate::api::helper);
+}
+
+fn api_app(base_path: &std::path::Path) -> laravel::Application {
+    laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_BASE_PATH", base_path.to_str().unwrap()),
+        ]))
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/api/posts", api::index);
+                route.get("/api/archive/{from}/{to}", api::between);
+                route.post("/api/posts", api::store);
+                route.post("/api/drafts", api::store);
+                route.get("/api/tenant", api::tenant);
+                route.get("/api/generic", api::generic::<u8>);
+            });
+        })
+        .create()
+}
+
+#[tokio::test]
+async fn handler_signatures_type_arguments_through_wrappers_bodies_and_responses() {
+    let base = tempfile::tempdir().unwrap();
+    let app = api_app(base.path());
+    let generated = laravel::wayfinder::generate(app.routes(), base.path()).unwrap();
+    let file = |path: &str| {
+        generated
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("no `{path}`"))
+            .contents
+            .clone()
+    };
+    let api = file("api.ts");
+    let warnings = generated.warnings.join("\n");
+
+    // `Result<Query<T>, E>` types the query string, and `Result<Json<Paginator<T>>, E>` the
+    // response, as a paginator declared once, generic over its items...
+    assert!(api.contains("RouteQueryOptions<PostFilters>"), "{api}");
+    assert!(
+        api.contains("export type index = {\n    body: never;\n    response: Paginator<Post>;\n};"),
+        "{api}"
+    );
+    assert!(
+        api.contains("import type { Paginator } from \"./pagination\";"),
+        "{api}"
+    );
+    assert!(file("pagination.ts").contains("export type Paginator<T> = {\n    current_page: number;\n    data: T[];"));
+    // `Params<(u64, u64)>` types the parameters in URI order, and a route parameter is text, so a
+    // 64-bit integer there isn't a warning...
+    assert!(
+        api.contains("args: { from: number; to: number } | [number, number]"),
+        "{api}"
+    );
+    assert!(!warnings.contains("api::between"), "{warnings}");
+    // A `ValidRequest<T>` body, and the JSON behind a status code...
+    assert!(
+        api.contains("export type store = {\n    body: NewPost;\n    response: Post;\n};"),
+        "{api}"
+    );
+    // A handler of two routes has both, from one description...
+    assert!(
+        api.contains("export const store = {\n    \"/api/posts\": store$0,\n    \"/api/drafts\": store$1,\n};"),
+        "{api}"
+    );
+    assert_eq!(api.matches("export type store =").count(), 1, "{api}");
+    // ...and each route's definition carries it, so a request can be typed from the definition.
+    assert!(
+        api.contains(r#"__wayfinder.RouteDefinition<"post", store> => ({"#),
+        "{api}"
+    );
+    assert!(file("index.ts").contains("readonly __types?: TTypes;"));
+    // `Session` never crosses the wire, so it isn't a warning; an extractor that doesn't say what it
+    // reads, and a response built by hand, are...
+    assert!(!warnings.contains("Session"), "{warnings}");
+    assert!(
+        warnings.contains("`wayfinder::api::tenant`: the argument `wayfinder::api::Tenant` doesn't implement `laravel::wayfinder::Argument`"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("`wayfinder::api::tenant`: the response `laravel::http::response::Response` doesn't implement `laravel::wayfinder::Responds`"),
+        "{warnings}"
+    );
+    assert!(
+        api.contains("export type tenant = {\n    body: never;\n    response: unknown;\n};"),
+        "{api}"
+    );
+    // A generic handler has no route function, and says so...
+    assert!(
+        warnings.contains(
+            "`GET|HEAD /api/generic` has no route function: its handler `wayfinder::api::generic<u8>` is generic"
+        ),
+        "{warnings}"
+    );
+    assert!(!api.contains("generic"), "{api}");
+}
+
+/// Models whose JSON names its keys with `rename_all`.
+mod blog {
+    use laravel::model::{BelongsTo, HasMany, model};
+
+    #[model]
+    #[serde(rename_all = "camelCase")]
+    pub struct Author {
+        pub id: i64,
+        pub display_name: String,
+        #[has_many]
+        pub blog_posts: HasMany<BlogPost>,
+    }
+
+    #[model]
+    pub struct BlogPost {
+        pub id: i64,
+        pub author_id: i64,
+        #[belongs_to]
+        pub author: BelongsTo<Author>,
+    }
+}
+
+/// Types whose JSON Serde shapes in ways that are easy to get wrong.
+#[allow(dead_code)]
+mod shapes {
+    use std::collections::HashMap;
+    use std::marker::PhantomData;
+
+    use laravel::wayfinder::Wayfinder;
+    use serde::Serialize;
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Tree<T> {
+        pub value: T,
+        pub children: Vec<Tree<T>>,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Bounded<T: Clone> {
+        pub value: T,
+        pub children: Vec<Bounded<T>>,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Forest {
+        pub trees: Vec<Tree<u32>>,
+        pub names: Tree<String>,
+        pub bounded: Bounded<u8>,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Inner {
+        pub inner: String,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    #[serde(tag = "kind")]
+    pub enum Shape {
+        Circle { radius: f32 },
+        Square { side: f32 },
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Flattened {
+        pub name: String,
+        #[serde(flatten)]
+        pub inner: Option<Inner>,
+        #[serde(flatten)]
+        pub extra: HashMap<String, u32>,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct WithShape {
+        pub name: String,
+        #[serde(flatten)]
+        pub shape: Shape,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Marker;
+
+    #[derive(Serialize, Wayfinder)]
+    #[serde(tag = "type")]
+    pub enum Event {
+        Ping(Marker),
+        Note(Inner),
+    }
+
+    #[derive(Debug, Clone, Serialize, Wayfinder)]
+    #[serde(into = "String")]
+    pub struct Code(pub u32);
+
+    impl From<Code> for String {
+        fn from(code: Code) -> Self {
+            code.0.to_string()
+        }
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    #[serde(rename_all_fields = "camelCase")]
+    pub enum Change {
+        Moved { from_place: String },
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    #[serde(tag = "type")]
+    pub enum Reply {
+        Text {
+            body: String,
+        },
+        #[serde(untagged)]
+        Raw(String),
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Pair(pub u8, #[serde(skip)] pub u8, pub String);
+
+    #[derive(Serialize, Wayfinder)]
+    #[serde(transparent)]
+    pub struct Meters {
+        pub value: f32,
+        #[serde(skip)]
+        pub unit: PhantomData<()>,
+    }
+
+    /// Reads every file in `src/**/*.rs`.
+    #[derive(Serialize, Wayfinder)]
+    pub struct Glob {
+        pub pattern: String,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Misc {
+        #[wayfinder(type = "`${number}px`")]
+        pub width: String,
+        pub name: Box<str>,
+        pub shared: std::sync::Arc<str>,
+        pub count: std::num::NonZeroU32,
+        pub timeout: std::time::Duration,
+        pub address: std::net::IpAddr,
+        pub at: jiff::ZonedDateTime,
+        pub huge: i128,
+        pub views: u64,
+        pub owner_id: u64,
+        #[wayfinder(type = "number")]
+        pub likes: u64,
+        pub opaque: Opaque,
+    }
+
+    /// A type without `TypeScript`.
+    #[derive(Serialize)]
+    pub struct Opaque;
+}
+
+#[test]
+fn relation_keys_follow_the_models_rename_all_with_their_aggregates() {
+    let blog = module("blog");
+
+    // A relation is named as the model's JSON names it, as are `with_count` and `with_exists`...
+    assert!(
+        blog.contains("    displayName: string;\n    blogPosts?: BlogPost[];\n"),
+        "{blog}"
+    );
+    assert!(blog.contains("    blogPostsCount?: number;\n"), "{blog}");
+    assert!(blog.contains("    blogPostsExists?: boolean;\n"), "{blog}");
+    assert!(!blog.contains("blog_posts"), "{blog}");
+    assert!(blog.contains("    author?: Author;\n"), "{blog}");
+    assert!(blog.contains("    author_count?: number;\n"), "{blog}");
+}
+
+#[test]
+fn a_recursive_generic_type_is_declared_once_with_its_parameters() {
+    let shapes = module("shapes");
+
+    assert!(
+        shapes.contains("export type Tree<T> = {\n    value: T;\n    children: Tree<T>[];\n};"),
+        "{shapes}"
+    );
+    assert!(
+        shapes.contains("    trees: Tree<number>[];\n    names: Tree<string>;\n"),
+        "{shapes}"
+    );
+    // A generic type whose parameters have bounds is written out where it's used, and where it
+    // holds itself, it's `unknown`, with a warning, instead of overflowing the stack...
+    assert!(
+        shapes.contains("    bounded: {\n        value: number;\n        children: unknown[];\n    };\n"),
+        "{shapes}"
+    );
+    assert!(
+        warnings().contains("`wayfinder::shapes::Bounded<u8>` holds itself"),
+        "{}",
+        warnings()
+    );
+}
+
+#[test]
+fn flattened_types_keep_their_meaning() {
+    let shapes = module("shapes");
+
+    // A flattened `Option`'s fields may be missing, and a flattened map's index signature admits
+    // the named fields' values too...
+    assert!(
+        shapes.contains(
+            "export type Flattened = {\n    name: string;\n    inner?: string;\n    [key: string]: number | string | undefined;\n};"
+        ),
+        "{shapes}"
+    );
+    // A flattened union is grouped...
+    assert!(
+        shapes.contains("export type WithShape = {\n    name: string;\n} & Shape;"),
+        "{shapes}"
+    );
+    // An internally tagged variant that holds a unit struct is its tag alone...
+    assert!(
+        shapes.contains("export type Event = { type: \"Ping\" } | { type: \"Note\" } & Inner;"),
+        "{shapes}"
+    );
+    assert!(!shapes.contains("Marker"), "{shapes}");
+}
+
+#[test]
+fn serde_attributes_that_change_the_shape_are_followed() {
+    let shapes = module("shapes");
+
+    assert!(shapes.contains("export type Code = string;"), "{shapes}");
+    assert!(
+        shapes.contains("export type Change = { Moved: {\n    fromPlace: string;\n} };"),
+        "{shapes}"
+    );
+    assert!(
+        shapes.contains("export type Reply = {\n    type: \"Text\";\n    body: string;\n} | string;"),
+        "{shapes}"
+    );
+    assert!(shapes.contains("export type Pair = [number, string];"), "{shapes}");
+    assert!(shapes.contains("export type Meters = number;"), "{shapes}");
+}
+
+#[test]
+fn a_comment_ending_in_its_text_doesnt_end_the_doc_comment() {
+    let shapes = module("shapes");
+
+    assert!(
+        shapes.contains(" * Reads every file in `src/**\\/*.rs`.\n */"),
+        "{shapes}"
+    );
+}
+
+#[test]
+fn unknown_types_and_wide_integers_are_warnings() {
+    let shapes = module("shapes");
+    let warnings = warnings();
+
+    // `#[wayfinder(type = "..")]` describes a field, and says a `u64` stays small...
+    assert!(shapes.contains("    width: `${number}px`;\n"), "{shapes}");
+    assert!(shapes.contains("    likes: number;\n"), "{shapes}");
+    for (field, ty) in [
+        ("name", "string"),
+        ("shared", "string"),
+        ("count", "number"),
+        ("timeout", "{ secs: number; nanos: number }"),
+        ("address", "string"),
+        ("at", "string"),
+        ("owner_id", "number"),
+        ("views", "number"),
+    ] {
+        assert!(shapes.contains(&format!("    {field}: {ty};\n")), "{field}: {shapes}");
+    }
+    // A 128-bit integer isn't a number JavaScript can read, and a type without `TypeScript` is
+    // `unknown`: each is a warning...
+    assert!(shapes.contains("    huge: unknown /* `i128` */;\n"), "{shapes}");
+    assert!(
+        warnings.contains("`wayfinder::shapes::Misc`: a `i128` is a JSON number"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("`wayfinder::shapes::Misc`: `wayfinder::shapes::Opaque` doesn't implement `TypeScript`"),
+        "{warnings}"
+    );
+    // A `u64` outside a key is a warning, but a key, such as `owner_id`, isn't...
+    assert!(
+        warnings.contains("`wayfinder::shapes::Misc`: a `u64` is a `number`"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("`wayfinder::blog::"), "{warnings}");
+}
+
+/// The warnings of every declared type, one per line.
+fn warnings() -> String {
+    let mut types = Types::default();
+    types.declare_all();
+    types.warnings().join("\n")
+}
+
+#[tokio::test]
+async fn strict_fails_on_warnings_and_names_them() {
+    use laravel::testing::MakesConsoleRequests;
+
+    let directory = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let app = api_app(base.path());
+    let command = format!("wayfinder:generate --path={}", directory.path().display());
+
+    app.command(&command)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("`wayfinder::api::Tenant` doesn't implement `laravel::wayfinder::Argument`");
+    app.command(&format!("{command} --strict"))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("`--strict` fails");
 }

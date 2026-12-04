@@ -46,6 +46,40 @@ pub trait TypeScript: 'static {
     fn __fields(_types: &mut Types) -> Option<Vec<__Field>> {
         None
     }
+
+    /// What `#[serde(flatten)]` merges into the struct that holds this type.
+    #[doc(hidden)]
+    fn __flatten(types: &mut Types) -> __Flatten {
+        match Self::__fields(types) {
+            Some(fields) => __Flatten::Fields(fields),
+            None => __Flatten::Type(Self::typescript(types)),
+        }
+    }
+
+    /// The elements of a tuple, which `Params<(A, B)>` reads in URI order.
+    #[doc(hidden)]
+    fn __elements(_types: &mut Types) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The body of a generic type's declaration, described with its type parameters standing in
+    /// for its arguments, as `#[derive(Wayfinder)]` writes it.
+    #[doc(hidden)]
+    fn __body(types: &mut Types) -> String {
+        Self::typescript(types)
+    }
+}
+
+/// What a flattened field adds to the struct that holds it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum __Flatten {
+    /// The fields of a struct, merged in.
+    Fields(Vec<__Field>),
+    /// The values of a map, whose keys sit beside the struct's own.
+    Map(String),
+    /// Any other type, intersected with the struct.
+    Type(String),
 }
 
 /// The named types that TypeScript types refer to, which `wayfinder:generate` writes to a file for
@@ -56,6 +90,14 @@ pub struct Types {
     by_type: HashMap<TypeId, usize>,
     /// The file of each module whose types aren't written to their top-level module's file.
     placed: HashMap<String, String>,
+    /// What couldn't be described faithfully, such as a type without `TypeScript`.
+    warnings: Vec<String>,
+    /// What is being described, innermost last, which a warning names.
+    context: Vec<String>,
+    /// The generic types whose bodies are being inlined, so a recursive one stops.
+    inlining: Vec<TypeId>,
+    /// Whether 64-bit integers are keys here, such as `id` and `user_id`, which stay below 2^53.
+    keys: usize,
 }
 
 /// A named type, as `export type Post = { .. }` declares it.
@@ -67,6 +109,8 @@ pub struct Declaration {
     pub docs: String,
     /// The TypeScript type it names, whose references [`resolve`] names.
     pub body: String,
+    /// The type parameters of a generic type, such as `T` in `Page<T>`.
+    pub params: Vec<String>,
     /// For an enum of unit variants, each variant's name and its TypeScript literal, which
     /// `wayfinder:generate` writes as a constant the frontend can compare values with.
     pub constants: Option<Vec<(String, String)>>,
@@ -105,6 +149,44 @@ impl Types {
         self.declare_with::<T>(path, docs, Some(constants), |_| __private::union(&literals))
     }
 
+    /// A reference to the generic type `T` with `args`, such as `Page<Post>`, declared once at
+    /// `path` with `params`, such as `export type Page<T> = { .. }`. `T` is the type instantiated
+    /// with stand-ins for its parameters, so every instantiation shares one declaration, and a
+    /// recursive one, such as a tree's children, refers to it instead of repeating it.
+    pub fn declare_generic<T: 'static>(
+        &mut self,
+        path: &'static str,
+        docs: &str,
+        params: &[&str],
+        args: &[String],
+        body: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        let reference = self.declare_with::<T>(path, docs, None, body);
+        if let Some(&index) = self.by_type.get(&TypeId::of::<T>()) {
+            self.declarations[index].params = params.iter().map(|param| (*param).to_owned()).collect();
+        }
+        format!("{reference}<{}>", args.join(", "))
+    }
+
+    /// The body of the generic type `T`, written where it's used, as a type whose parameters have
+    /// bounds is. A type that holds itself would never end, so it's `unknown` there, with a warning.
+    #[doc(hidden)]
+    pub fn __inline<T: 'static>(&mut self, body: impl FnOnce(&mut Self) -> String) -> String {
+        let id = TypeId::of::<T>();
+        if self.inlining.contains(&id) {
+            self.warn(format!(
+                "`{}` holds itself, and a generic type with bounds is written out where it's used, so it's `unknown` there: \
+                 describe it with `#[wayfinder(type = \"..\")]` or implement `TypeScript` for it",
+                std::any::type_name::<T>()
+            ));
+            return "unknown".to_owned();
+        }
+        self.inlining.push(id);
+        let body = body(self);
+        self.inlining.pop();
+        body
+    }
+
     fn declare_with<T: 'static>(
         &mut self,
         path: &'static str,
@@ -122,11 +204,62 @@ impl Types {
             path: path.to_owned(),
             docs: docs.to_owned(),
             body: String::new(),
+            params: Vec::new(),
             constants,
         });
-        self.declarations[index].body = body(self);
+        let body = self.within(format!("`{path}`"), body);
+        self.declarations[index].body = body;
 
         reference(path)
+    }
+
+    /// Describe something with `context` named in the warnings it raises, such as a route.
+    pub fn within<R>(&mut self, context: impl Into<String>, describe: impl FnOnce(&mut Self) -> R) -> R {
+        self.context.push(context.into());
+        let described = describe(self);
+        self.context.pop();
+        described
+    }
+
+    /// Note something that the TypeScript can't say faithfully, such as a type that doesn't
+    /// implement [`TypeScript`]. `wayfinder:generate` prints each warning, and fails on them with
+    /// `--strict`.
+    pub fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let message = match self.context.last() {
+            Some(context) => format!("{context}: {message}"),
+            None => message,
+        };
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
+    /// The warnings raised so far, in order.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Describe a key, such as `id` or `user_id`, whose 64-bit integers stay below 2^53, so they
+    /// are numbers without a warning.
+    #[doc(hidden)]
+    pub fn __keys<R>(&mut self, describe: impl FnOnce(&mut Self) -> R) -> R {
+        self.keys += 1;
+        let described = describe(self);
+        self.keys -= 1;
+        described
+    }
+
+    /// A 64-bit integer, which JavaScript reads exactly only below 2^53.
+    fn wide(&mut self, rust: &str) -> String {
+        if self.keys == 0 {
+            self.warn(format!(
+                "a `{rust}` is a `number`, which JavaScript rounds above 2^53: if it may grow that large, send it as \
+                 a string; otherwise, say so with `#[wayfinder(type = \"number\")]`"
+            ));
+        }
+        "number".to_owned()
     }
 
     /// Declare every type that a macro listed for `wayfinder:generate`, such as each model and
@@ -217,7 +350,12 @@ impl Types {
                 );
             } else {
                 let body = self.resolve(&declaration.body, &path, &mut module.imports);
-                let _ = writeln!(module.body, "export type {name} = {body};");
+                let params = if declaration.params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", declaration.params.join(", "))
+                };
+                let _ = writeln!(module.body, "export type {name}{params} = {body};");
             }
         }
         Ok(modules)
@@ -303,6 +441,8 @@ pub(crate) fn comment(output: &mut String, docs: &str, indent: &str) {
     let _ = writeln!(output, "{indent}/**");
     for line in docs.trim().lines() {
         let line = line.strip_prefix(' ').unwrap_or(line).trim_end();
+        // A `*/` in the text, as in a `src/**/*.rs` glob, would end the comment...
+        let line = line.replace("*/", "*\\/");
         let _ = writeln!(output, "{indent} *{}{line}", if line.is_empty() { "" } else { " " });
     }
     let _ = writeln!(output, "{indent} */");
@@ -322,7 +462,9 @@ pub struct __Field {
 }
 
 /// What a handler argument tells `wayfinder:generate` about its route, registered by the macro
-/// of the argument's type.
+/// of the argument's type. A handler whose signature is read where it's defined, as
+/// `laravel::wayfinder::handlers!()` arranges, looks an argument up here when it doesn't implement the
+/// `Argument` trait.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct __Argument {
@@ -342,8 +484,14 @@ pub enum __Role {
     },
     /// The query string.
     Query(String),
-    /// The route parameters, from `Params<T>`.
+    /// The route parameters by name, from `Params<T>` of a struct.
     Params(Vec<__Field>),
+    /// The route parameters in URI order, from `Params<T>` of a value or a tuple.
+    Positional(Vec<String>),
+    /// The request body, from `Valid<T>`, `ValidRequest<T>`, or `Json<T>`.
+    Body(String),
+    /// An argument that never crosses the wire, such as `Session` or `Inject<T>`.
+    Inert,
 }
 
 inventory::collect!(__Argument);
@@ -373,7 +521,7 @@ pub mod __private {
     use std::fmt::Write as _;
     use std::marker::PhantomData;
 
-    use super::{__Field, TypeScript, Types};
+    use super::{__Field, __Flatten, TypeScript, Types};
 
     /// Describes a field's type when it implements [`TypeScript`], and as `unknown` otherwise.
     /// Call the methods on `&Probe<T>`: `Typed` takes `&self`, so method resolution prefers it to
@@ -397,6 +545,7 @@ pub mod __private {
     pub trait Typed {
         fn __typescript(&self, types: &mut Types) -> String;
         fn __fields(&self, types: &mut Types) -> Option<Vec<__Field>>;
+        fn __flatten(&self, types: &mut Types) -> __Flatten;
     }
 
     impl<T: TypeScript> Typed for Probe<T> {
@@ -407,47 +556,107 @@ pub mod __private {
         fn __fields(&self, types: &mut Types) -> Option<Vec<__Field>> {
             T::__fields(types)
         }
+
+        fn __flatten(&self, types: &mut Types) -> __Flatten {
+            T::__flatten(types)
+        }
     }
 
     pub trait Untyped {
         fn __typescript(&self, types: &mut Types) -> String;
         fn __fields(&self, types: &mut Types) -> Option<Vec<__Field>>;
+        fn __flatten(&self, types: &mut Types) -> __Flatten;
     }
 
     impl<T> Untyped for &Probe<T> {
-        fn __typescript(&self, _: &mut Types) -> String {
-            format!(
-                "unknown /* `{}` doesn't implement `TypeScript` */",
-                std::any::type_name::<T>()
-            )
+        fn __typescript(&self, types: &mut Types) -> String {
+            let name = std::any::type_name::<T>();
+            types.warn(format!(
+                "`{name}` doesn't implement `TypeScript`, so it's `unknown`: derive `Wayfinder` on it, or describe \
+                 the field with `#[wayfinder(type = \"..\")]`"
+            ));
+            format!("unknown /* `{name}` doesn't implement `TypeScript` */")
         }
 
         fn __fields(&self, _: &mut Types) -> Option<Vec<__Field>> {
             None
         }
+
+        fn __flatten(&self, types: &mut Types) -> __Flatten {
+            __Flatten::Type(self.__typescript(types))
+        }
     }
 
-    /// An object type with the fields, one per line, then the types of flattened fields.
+    /// A field that only a custom Serde function writes, as `#[serde(with = "..")]` does.
+    pub fn custom(types: &mut Types, field: &str) -> String {
+        types.warn(format!(
+            "`{field}` is serialized with a custom function, so it's `unknown`: describe it with \
+             `#[wayfinder(type = \"..\")]`"
+        ));
+        "unknown /* serialized with a custom function */".to_owned()
+    }
+
+    /// An object type with the fields, one per line, and what flattened fields add: a map's
+    /// values as an index signature, and any other type intersected with it.
     #[must_use]
-    pub fn object(fields: &[__Field], flattened: &[String]) -> String {
+    pub fn object(fields: &[__Field], flattened: &[__Flatten]) -> String {
+        let mut extra = Vec::new();
+        let mut maps = Vec::new();
+        let mut fields = fields.to_vec();
+        for flattened in flattened {
+            match flattened {
+                __Flatten::Fields(inner) => fields.extend(inner.iter().cloned()),
+                __Flatten::Map(value) => maps.push(value.clone()),
+                __Flatten::Type(ty) => extra.push(grouped(ty.clone())),
+            }
+        }
+
         let mut object = String::new();
-        if !fields.is_empty() || flattened.is_empty() {
+        if !fields.is_empty() || !maps.is_empty() || extra.is_empty() {
             object.push_str("{\n");
-            for field in fields {
+            for field in &fields {
                 super::comment(&mut object, &field.docs, "    ");
                 let optional = if field.optional { "?" } else { "" };
                 let ty = field.ty.replace('\n', "\n    ");
                 let _ = writeln!(object, "    {}{optional}: {ty};", key(&field.name));
             }
+            // A map's keys sit beside the named fields, so its index signature must also admit
+            // their values...
+            if !maps.is_empty() {
+                let mut values: Vec<String> = Vec::new();
+                for value in maps.iter().chain(fields.iter().map(|field| &field.ty)) {
+                    let value = grouped(value.clone());
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                if fields.iter().any(|field| field.optional) {
+                    values.push("undefined".to_owned());
+                }
+                let values = values.join(" | ").replace('\n', "\n    ");
+                let _ = writeln!(object, "    [key: string]: {values};");
+            }
             object.push('}');
         }
-        for flattened in flattened {
+        for ty in extra {
             if !object.is_empty() {
                 object.push_str(" & ");
             }
-            object.push_str(flattened);
+            object.push_str(&ty);
         }
         object
+    }
+
+    /// An internally tagged variant that holds `content`: its tag beside the content's fields. A
+    /// unit struct adds nothing to the tag.
+    #[must_use]
+    pub fn tagged(tag: &str, literal: &str, content: &str) -> String {
+        let tag = format!("{{ {}: {literal} }}", key(tag));
+        if content == "null" {
+            tag
+        } else {
+            format!("{tag} & {}", grouped(content.to_owned()))
+        }
     }
 
     /// A union of the variants.
@@ -476,7 +685,7 @@ pub mod __private {
         if identifier { name.to_owned() } else { literal(name) }
     }
 
-    /// Wrap a union in parentheses, so `T[]` applies to all of it.
+    /// Wrap a union or an intersection in parentheses, so `T[]` or `& T` applies to all of it.
     #[must_use]
     pub fn grouped(ty: String) -> String {
         if ty.contains(" | ") || ty.contains(" & ") {
@@ -498,10 +707,26 @@ macro_rules! primitive {
 }
 
 primitive!("boolean": bool);
-primitive!("number": i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
-primitive!("string": char, String, &'static str, std::path::PathBuf, uuid::Uuid, ulid::Ulid);
+primitive!("number": i8, i16, i32, u8, u16, u32, f32, f64);
+primitive!(
+    "number": std::num::NonZeroI8,
+    std::num::NonZeroI16,
+    std::num::NonZeroI32,
+    std::num::NonZeroU8,
+    std::num::NonZeroU16,
+    std::num::NonZeroU32
+);
+primitive!("string": char, String, &'static str, Box<str>, Arc<str>, Rc<str>, std::borrow::Cow<'static, str>);
+primitive!("string": std::path::PathBuf, uuid::Uuid, ulid::Ulid);
+primitive!(
+    "string": std::net::IpAddr,
+    std::net::Ipv4Addr,
+    std::net::Ipv6Addr,
+    std::net::SocketAddr
+);
 primitive!(
     "string": jiff::Timestamp,
+    jiff::ZonedDateTime,
     jiff::Span,
     jiff::SignedDuration,
     jiff::civil::Date,
@@ -511,9 +736,70 @@ primitive!(
 primitive!("null": ());
 primitive!("unknown": serde_json::Value);
 
+/// A `Duration` serializes as its whole seconds and the nanoseconds past them.
+impl TypeScript for std::time::Duration {
+    fn typescript(_: &mut Types) -> String {
+        "{ secs: number; nanos: number }".to_owned()
+    }
+}
+
+macro_rules! wide {
+    ($($rust:ty),*) => {
+        $(impl TypeScript for $rust {
+            fn typescript(types: &mut Types) -> String {
+                types.wide(stringify!($rust))
+            }
+        })*
+    };
+}
+
+wide!(
+    i64,
+    u64,
+    isize,
+    usize,
+    std::num::NonZeroI64,
+    std::num::NonZeroU64,
+    std::num::NonZeroIsize,
+    std::num::NonZeroUsize
+);
+
+macro_rules! too_wide {
+    ($($rust:ty),*) => {
+        $(impl TypeScript for $rust {
+            fn typescript(types: &mut Types) -> String {
+                types.warn(concat!(
+                    "a `", stringify!($rust), "` is a JSON number that JavaScript can't read exactly, so it's `unknown`: ",
+                    "send it as a string, or describe it with `#[wayfinder(type = \"..\")]`"
+                ));
+                concat!("unknown /* `", stringify!($rust), "` */").to_owned()
+            }
+        })*
+    };
+}
+
+too_wide!(i128, u128, std::num::NonZeroI128, std::num::NonZeroU128);
+
 impl<T: TypeScript> TypeScript for Option<T> {
     fn typescript(types: &mut Types) -> String {
         format!("{} | null", T::typescript(types))
+    }
+
+    /// A flattened `Option` adds the inner fields when it's `Some`, and nothing when it's `None`.
+    fn __flatten(types: &mut Types) -> __Flatten {
+        match T::__flatten(types) {
+            __Flatten::Fields(fields) => __Flatten::Fields(
+                fields
+                    .into_iter()
+                    .map(|field| __Field {
+                        optional: true,
+                        ..field
+                    })
+                    .collect(),
+            ),
+            __Flatten::Map(value) => __Flatten::Map(value),
+            __Flatten::Type(ty) => __Flatten::Type(format!("{} | {{}}", __private::grouped(ty))),
+        }
     }
 }
 
@@ -533,6 +819,14 @@ macro_rules! wrapper {
 
             fn __fields(types: &mut Types) -> Option<Vec<__Field>> {
                 T::__fields(types)
+            }
+
+            fn __flatten(types: &mut Types) -> __Flatten {
+                T::__flatten(types)
+            }
+
+            fn __elements(types: &mut Types) -> Option<Vec<String>> {
+                T::__elements(types)
             }
         })*
     };
@@ -562,12 +856,21 @@ macro_rules! map {
     ($($map:ty),*) => {
         $(impl<K: TypeScript, V: TypeScript> TypeScript for $map {
             fn typescript(types: &mut Types) -> String {
-                // JSON objects have string keys, whatever the Rust key...
-                let _ = K::typescript(types);
-                format!("Record<string, {}>", V::typescript(types))
+                format!("Record<string, {}>", map_value::<K, V>(types))
+            }
+
+            fn __flatten(types: &mut Types) -> __Flatten {
+                __Flatten::Map(map_value::<K, V>(types))
             }
         })*
     };
+}
+
+/// The values of a map. JSON objects have string keys, whatever the Rust key, so an integer key
+/// is a string there, and can't be rounded.
+fn map_value<K: TypeScript, V: TypeScript>(types: &mut Types) -> String {
+    types.__keys(K::typescript);
+    V::typescript(types)
 }
 
 map!(HashMap<K, V>, BTreeMap<K, V>, indexmap::IndexMap<K, V>);
@@ -576,8 +879,11 @@ macro_rules! tuple {
     ($($name:ident),+) => {
         impl<$($name: TypeScript),+> TypeScript for ($($name,)+) {
             fn typescript(types: &mut Types) -> String {
-                let items: Vec<String> = vec![$($name::typescript(types)),+];
-                format!("[{}]", items.join(", "))
+                format!("[{}]", Self::__elements(types).unwrap_or_default().join(", "))
+            }
+
+            fn __elements(types: &mut Types) -> Option<Vec<String>> {
+                Some(vec![$($name::typescript(types)),+])
             }
         }
     };

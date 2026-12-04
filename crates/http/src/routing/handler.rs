@@ -50,6 +50,12 @@ impl HandlerId {
         Self::of_type::<H>()
     }
 
+    /// The handler's type, which a site that `handlers!` registered knows it by.
+    #[cfg(feature = "wayfinder")]
+    pub(crate) fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
     pub(super) fn of_type<H: 'static>() -> Self {
         Self {
             type_id: TypeId::of::<H>(),

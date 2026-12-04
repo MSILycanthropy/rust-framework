@@ -571,11 +571,20 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             }
         }
     });
+    // ...and, where a handler's signature is read, the model it takes...
+    let argument = quote! {
+        impl ::laravel::wayfinder::Argument for #name {
+            fn describe(__route: &mut ::laravel::wayfinder::Description<'_>) {
+                let __fields = <#name as ::laravel::wayfinder::TypeScript>::__fields(__route.types()).unwrap_or_default();
+                __route.binding(#parameter, #route_key_field, __fields);
+            }
+        }
+    };
     let typescript = syntax::typescript::expand(
         &item.clone().into(),
         &syntax::typescript::Options {
             relations: relations.iter().map(|relation| relation.ident.clone()).collect(),
-            extra: quote!(#(#binding)*),
+            extra: quote!(#(#binding)* #argument),
             ..typescript_options
         },
     )?;

@@ -856,3 +856,49 @@ fn pending<P>(
         fetch: Box::new(fetch),
     }
 }
+
+// The paginators serialize by hand, so their TypeScript is written by hand too, with the fields
+// their `Serialize` impls write. Each is declared once, generic over its items...
+crate::__wayfinder! {
+    impl<T: crate::wayfinder::TypeScript> crate::wayfinder::TypeScript for Paginator<T> {
+        fn typescript(types: &mut crate::wayfinder::Types) -> String {
+            let args = vec![T::typescript(types)];
+            types.declare_generic::<Paginator<()>>(
+                "laravel::pagination::Paginator",
+                "A page of items from `paginate`, which knows how many items and pages there are.",
+                &["T"],
+                &args,
+                |types| {
+                    let link = types.declare::<Link>(
+                        "laravel::pagination::PaginatorLink",
+                        "A link to a page, or a gap between runs of links, which has no `page` or `url`.",
+                        |_| "{\n    url: string | null;\n    label: string;\n    page?: number | null;\n    active: boolean;\n}".to_owned(),
+                    );
+                    format!(
+                        "{{\n    current_page: number;\n    data: T[];\n    first_page_url: string;\n    from: number | null;\n    \
+                         last_page: number;\n    last_page_url: string;\n    links: {link}[];\n    next_page_url: string | null;\n    \
+                         path: string;\n    per_page: number;\n    prev_page_url: string | null;\n    to: number | null;\n    total: number;\n}}"
+                    )
+                },
+            )
+        }
+    }
+
+    impl<T: crate::wayfinder::TypeScript> crate::wayfinder::TypeScript for SimplePaginator<T> {
+        fn typescript(types: &mut crate::wayfinder::Types) -> String {
+            let args = vec![T::typescript(types)];
+            types.declare_generic::<SimplePaginator<()>>(
+                "laravel::pagination::SimplePaginator",
+                "A page of items from `simple_paginate`, which knows only whether another page follows.",
+                &["T"],
+                &args,
+                |_| {
+                    "{\n    current_page: number;\n    current_page_url: string;\n    data: T[];\n    first_page_url: string;\n    \
+                     from: number | null;\n    next_page_url: string | null;\n    path: string;\n    per_page: number;\n    \
+                     prev_page_url: string | null;\n    to: number | null;\n}"
+                        .to_owned()
+                },
+            )
+        }
+    }
+}

@@ -8,8 +8,18 @@ export type QueryParams = {
 
 export type Method = "get" | "head" | "post" | "put" | "patch" | "delete" | "options" | "trace" | "connect";
 
-export type RouteDefinition<TMethod extends Method | Method[]> = {
+/**
+ * The body a route takes and the response it sends, from its handler's signature.
+ */
+export type RouteTypes = { body: unknown; response: unknown };
+
+export type RouteDefinition<TMethod extends Method | Method[], TTypes extends RouteTypes = RouteTypes> = {
     url: string;
+    /**
+     * Never set: it carries the route's body and response types, so a function that sends the
+     * request can type both from the definition alone.
+     */
+    readonly __types?: TTypes;
 } & (TMethod extends Method[] ? { methods: TMethod } : { method: TMethod });
 
 export type RouteFormDefinition<TMethod extends "get" | "post"> = {

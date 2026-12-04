@@ -230,3 +230,9 @@ impl Mailable for VerificationEmail {
 fn hash(email: &str) -> String {
     hex::encode(Sha1::digest(email.as_bytes()))
 }
+
+/// `EmailVerification` reads the session and the user, never the request's input.
+#[cfg(feature = "wayfinder")]
+impl<U: MustVerifyEmail> crate::wayfinder::Argument for EmailVerification<U> {
+    fn describe(_: &mut crate::wayfinder::Description<'_>) {}
+}

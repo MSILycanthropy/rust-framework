@@ -342,3 +342,9 @@ fn now() -> u128 {
 fn invalid() -> Error {
     InvalidInput::new().with("email", INVALID).into()
 }
+
+/// `Passwords` reads the session and the user, never the request's input.
+#[cfg(feature = "wayfinder")]
+impl<U: Authenticatable> crate::wayfinder::Argument for Passwords<U> {
+    fn describe(_: &mut crate::wayfinder::Description<'_>) {}
+}

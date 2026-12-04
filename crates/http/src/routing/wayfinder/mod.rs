@@ -9,12 +9,15 @@
 //! Only handlers of the crate whose route file registers them are written, so the routes that the
 //! framework and packages register stay out, as do handlers marked `#[laravel::wayfinder(ignore)]`.
 
+pub mod handlers;
+
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use self::handlers::{__Site, Description, Response};
 use super::pattern::{Segment, encode_text};
 use super::table::{RouteInfo, RouteTable};
 use crate::wayfinder::__private::{key, literal};
@@ -36,47 +39,103 @@ pub struct File {
     pub contents: String,
 }
 
+/// What [`generate`] wrote, and what it couldn't describe faithfully.
+#[derive(Debug, Default)]
+pub struct Generated {
+    pub files: Vec<File>,
+    /// Each type that came out `unknown`, each argument or response a route's TypeScript leaves
+    /// out, and each of the application's routes that has no function, which `--strict` fails on.
+    pub warnings: Vec<String>,
+    /// The routes left out by design, such as those with a closure for a handler.
+    pub skipped: Vec<String>,
+}
+
+/// What a handler takes and returns, from its signature or the router's record of its arguments.
+struct Signature {
+    roles: Vec<__Role>,
+    response: Option<Response>,
+}
+
 /// The files for the application's routes and types, and for the `VITE_` variables of the `.env`
 /// files in `base_path`.
 ///
 /// # Errors
 ///
 /// Fails when two types in one file have the same name, or when a `.env` file is invalid.
-pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, String> {
+pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Generated, String> {
     let mut types = Types::default();
     types.declare_all();
-    let registry: HashMap<TypeId, &__Argument> = inventory::iter::<__Argument>
+    let registry: HashMap<TypeId, &'static __Argument> = inventory::iter::<__Argument>
         .into_iter()
         .map(|argument| ((argument.type_id)(), argument))
+        .collect();
+    // A handler registered twice is described once...
+    let sites: HashMap<TypeId, fn(&mut Description<'_>)> = inventory::iter::<__Site>
+        .into_iter()
+        .map(|site| ((site.handler)(), site.describe))
         .collect();
     let ignored: BTreeSet<&str> = inventory::iter::<__Ignored>
         .into_iter()
         .map(|ignored| ignored.handler)
         .collect();
     let routes: Vec<&RouteInfo> = table.iter().collect();
+    let mut skipped = Vec::new();
+    let label = |index: usize| {
+        let route = routes[index];
+        format!("{} {}", route.methods.join("|"), route_of(route))
+    };
 
-    let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<usize>>> = BTreeMap::new();
+    let mut modules: BTreeMap<&str, BTreeMap<&str, (TypeId, Vec<usize>)>> = BTreeMap::new();
     for (handler, indexes) in &table.handlers {
-        // A closure's path is the compiler's name for it, which no frontend could import...
-        if handler.name.contains("{{closure}}") || handler.name.contains('<') || ignored.contains(handler.name) {
-            continue;
-        }
-        let Some((module, function)) = handler.name.rsplit_once("::") else {
-            continue;
-        };
-        // Only the application's handlers, registered by its route files: the framework's and
+        // Only the routes that the application's route files register: the framework's and
         // packages' routes aren't the application's to call...
-        let owner = handler.name.split("::").next();
         let mut indexes: Vec<usize> = indexes
             .iter()
             .copied()
-            .filter(|&index| table.applications[index] == owner)
+            .filter(|&index| table.applications[index].is_some())
             .collect();
-        if indexes.is_empty() {
+        indexes.sort_unstable();
+        if indexes.is_empty() || ignored.contains(handler.name) {
             continue;
         }
-        indexes.sort_unstable();
-        modules.entry(module).or_default().insert(function, indexes);
+        // A closure's path is the compiler's name for it, which no frontend could import...
+        if handler.name.contains("{{closure}}") {
+            skipped.extend(indexes.iter().map(|&index| {
+                format!(
+                    "`{}` has a closure for a handler, so it has no route function",
+                    label(index)
+                )
+            }));
+            continue;
+        }
+        let owner = handler.name.split("::").next();
+        let application = indexes.iter().find_map(|&index| table.applications[index]);
+        let reason = if handler.name.contains('<') {
+            Some(format!(
+                "its handler `{}` is generic or a trait's method, which TypeScript can't name",
+                handler.name
+            ))
+        } else if owner != application {
+            Some(format!(
+                "its handler `{}` is in another crate than the application's, `{}`",
+                handler.name,
+                application.unwrap_or_default()
+            ))
+        } else {
+            None
+        };
+        let split = handler.name.rsplit_once("::");
+        if let (None, Some((module, function))) = (&reason, split) {
+            modules
+                .entry(module)
+                .or_default()
+                .insert(function, (handler.type_id(), indexes));
+            continue;
+        }
+        let reason = reason.unwrap_or_else(|| format!("its handler `{}` has no module", handler.name));
+        for index in indexes {
+            types.warn(format!("`{}` has no route function: {reason}", label(index)));
+        }
     }
     // A handler module's types are written next to its route functions...
     for module in modules.keys() {
@@ -86,17 +145,43 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
     // The route functions refer to types that are named only once every route has described its
     // types, so they're resolved after...
     let mut handlers = Vec::new();
+    let mut unscanned = false;
     for (module, functions) in &modules {
         let mut specs_of = Vec::new();
         let mut exports = Vec::new();
-        for (function, indexes) in functions {
+        for (function, (type_id, indexes)) in functions {
+            let path = format!("{module}::{function}");
+            let signature = types.within(format!("`{path}`"), |types| match sites.get(type_id) {
+                Some(describe) => {
+                    let mut description = Description::new(types, &registry);
+                    describe(&mut description);
+                    Signature {
+                        roles: description.roles,
+                        response: description.response,
+                    }
+                }
+                None => {
+                    // Silence here would hide an `unknown` response. With no sites at all `handlers!`
+                    // isn't set up, which is said once below instead of once a handler.
+                    if sites.is_empty() {
+                        unscanned = true;
+                    } else {
+                        types.warn(
+                            "`laravel::wayfinder::handlers!()` didn't register it, so its response is `unknown`: it \
+                             registers an async function in the handlers module that isn't generic, when the \
+                             function and the modules above it are `pub` or `pub(crate)`",
+                        );
+                    }
+                    fallback(&table.arguments[indexes[0]], &registry, types)
+                }
+            });
             let specs: Vec<Spec> = indexes
                 .iter()
-                .map(|&index| Spec::of(routes[index], &table.arguments[index], &registry, &mut types))
+                .map(|&index| Spec::of(routes[index], &signature.roles))
                 .collect();
             let name = safe(function);
             exports.push(name);
-            specs_of.push((function, specs));
+            specs_of.push((function, specs, signature));
         }
         handlers.push((file_of(module), *module, specs_of, exports));
     }
@@ -109,8 +194,14 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
     let mut with_runtime = BTreeSet::new();
     for (path, module, specs_of, exports) in handlers {
         let mut source = String::new();
-        for (function, specs) in &specs_of {
-            write_handler(&mut source, function, &format!("{module}::{function}"), specs);
+        for (function, specs, signature) in &specs_of {
+            write_handler(
+                &mut source,
+                function,
+                &format!("{module}::{function}"),
+                specs,
+                signature,
+            );
         }
         let (imports, body) = files.entry(path.clone()).or_default();
         let source = types.resolve(&source, &path, imports);
@@ -148,7 +239,40 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
             contents,
         });
     }
-    Ok(output)
+    let mut warnings = types.warnings().to_vec();
+    if unscanned {
+        warnings.push(String::from(
+            "no handler's signature was read, so every response is `unknown`: call \
+             `laravel::wayfinder::handlers!()` in the application's `lib.rs`",
+        ));
+    }
+    Ok(Generated {
+        files: output,
+        warnings,
+        skipped,
+    })
+}
+
+/// A handler that `handlers!` didn't register, described by the exact types of its arguments
+/// that the macros registered. Its response is unknown, and any other argument is left out.
+fn fallback(arguments: &[TypeId], registry: &HashMap<TypeId, &'static __Argument>, types: &mut Types) -> Signature {
+    let mut roles = Vec::new();
+    let mut unknown = 0;
+    for id in arguments {
+        match registry.get(id) {
+            Some(argument) => match (argument.describe)(types) {
+                __Role::Inert => {}
+                role => roles.push(role),
+            },
+            None => unknown += 1,
+        }
+    }
+    if unknown > 0 {
+        types.warn(format!(
+            "{unknown} of its arguments couldn't be read, so its route's TypeScript leaves them out"
+        ));
+    }
+    Signature { roles, response: None }
 }
 
 /// `vite-env.d.ts`, which types each `VITE_` variable that Vite exposes on `import.meta.env`, from
@@ -298,19 +422,25 @@ struct Param {
     optional: bool,
 }
 
-impl Spec {
-    fn of(route: &RouteInfo, arguments: &[TypeId], registry: &HashMap<TypeId, &__Argument>, types: &mut Types) -> Self {
-        let roles: Vec<__Role> = arguments
-            .iter()
-            .filter_map(|id| registry.get(id))
-            .map(|argument| (argument.describe)(types))
-            .collect();
+/// The domain and URI of a route, as `route:list` names it.
+fn route_of(route: &RouteInfo) -> String {
+    match &route.domain {
+        Some(domain) => format!("//{domain}{}", route.uri),
+        None => route.uri.clone(),
+    }
+}
 
+impl Spec {
+    fn of(route: &RouteInfo, roles: &[__Role]) -> Self {
         let query = roles.iter().find_map(|role| match role {
             __Role::Query(ty) => Some(ty.clone()),
             _ => None,
         });
-
+        let positional = roles.iter().find_map(|role| match role {
+            __Role::Positional(types) => Some(types),
+            _ => None,
+        });
+        // Domain parameters come first, as `Params<T>` receives them.
         let domain = route
             .domain
             .iter()
@@ -329,7 +459,11 @@ impl Spec {
         });
         let params = domain
             .chain(path)
-            .map(|(name, field, optional)| Param::of(name, field.as_deref(), optional, &roles))
+            .enumerate()
+            .map(|(index, (name, field, optional))| {
+                let at = positional.and_then(|types| types.get(index)).map(String::as_str);
+                Param::of(name, field.as_deref(), optional, roles, at)
+            })
             .collect();
 
         let methods = if route.methods == ["ANY"] {
@@ -359,7 +493,7 @@ impl Spec {
 }
 
 impl Param {
-    fn of(name: String, field: Option<&str>, optional: bool, roles: &[__Role]) -> Self {
+    fn of(name: String, field: Option<&str>, optional: bool, roles: &[__Role], positional: Option<&str>) -> Self {
         let binding = roles.iter().find_map(|role| match role {
             __Role::Binding { parameter, key, fields } if *parameter == name => Some((*key, fields)),
             _ => None,
@@ -381,11 +515,14 @@ impl Param {
         }
 
         let typed = roles.iter().find_map(|role| match role {
-            __Role::Params(fields) => fields.iter().find(|field| field.name == name),
+            __Role::Params(fields) => fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.ty.as_str()),
             _ => None,
         });
-        let ty = match typed {
-            Some(field) => non_null(&field.ty),
+        let ty = match typed.or(positional) {
+            Some(ty) => non_null(ty),
             None => "string | number".to_owned(),
         };
         Self {
@@ -404,8 +541,9 @@ fn non_null(ty: &str) -> String {
 
 /// Write the export for a handler: its route's function, or, for a handler of several routes, a
 /// dictionary of their functions by URI.
-fn write_handler(source: &mut String, function: &str, handler: &str, specs: &[Spec]) {
+fn write_handler(source: &mut String, function: &str, handler: &str, specs: &[Spec], signature: &Signature) {
     let name = &safe(function);
+    write_types(source, name, signature);
     let mut doc = format!("/**\n * @see {handler}\n");
     for spec in specs {
         let _ = writeln!(
@@ -418,7 +556,7 @@ fn write_handler(source: &mut String, function: &str, handler: &str, specs: &[Sp
     doc.push_str(" */\n");
 
     if let [spec] = specs {
-        let expression = write_route(source, name, spec);
+        let expression = write_route(source, name, name, spec);
         source.push_str(&doc);
         let _ = writeln!(source, "export const {name} = {expression};\n");
         return;
@@ -430,7 +568,7 @@ fn write_handler(source: &mut String, function: &str, handler: &str, specs: &[Sp
     let mut entries = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         let local = format!("{name}${index}");
-        let expression = write_route(source, &local, spec);
+        let expression = write_route(source, &local, name, spec);
         let _ = writeln!(source, "const {local} = {expression};\n");
         let route = spec.route();
         let key = if routes.iter().filter(|other| **other == route).count() > 1 {
@@ -450,8 +588,37 @@ fn write_handler(source: &mut String, function: &str, handler: &str, specs: &[Sp
     let _ = writeln!(source, "export const {name} = {{\n{}\n}};\n", entries.join("\n"));
 }
 
+/// Write the type of the same name as a handler's export, with the body its routes take and the
+/// response they send: `store["body"]` and `store["response"]`.
+fn write_types(source: &mut String, name: &str, signature: &Signature) {
+    let body = signature
+        .roles
+        .iter()
+        .find_map(|role| match role {
+            __Role::Body(ty) => Some(ty.as_str()),
+            _ => None,
+        })
+        .unwrap_or("never");
+    let response = match &signature.response {
+        Some(Response::Json(ty)) => ty.as_str(),
+        Some(Response::Text) => "string",
+        Some(Response::Empty | Response::Visit) => "void",
+        Some(Response::Binary) => "Blob",
+        None => "unknown",
+    };
+    let indent = |ty: &str| ty.replace('\n', "\n    ");
+    let _ = writeln!(
+        source,
+        "/**\n * The body that `{name}` takes, and the response it sends.\n */\nexport type {name} = {{\n    body: {};\n    response: {};\n}};\n",
+        indent(body),
+        indent(response)
+    );
+}
+
 /// Write the functions of a route, named after `local`, and return the expression of its export.
-fn write_route(source: &mut String, local: &str, spec: &Spec) -> String {
+/// Each function's definition carries `types`, the type of the handler's body and response, so
+/// code that sends the request can read them from it.
+fn write_route(source: &mut String, local: &str, types: &str, spec: &Spec) -> String {
     let params = &spec.params;
     let optional = if params.iter().all(|param| param.optional) {
         "?"
@@ -499,14 +666,14 @@ fn write_route(source: &mut String, local: &str, spec: &Spec) -> String {
     let primary = &spec.methods[0];
     let _ = writeln!(
         source,
-        "const {local}$route = {signature}: __wayfinder.RouteDefinition<\"{primary}\"> => ({{\n    url: {local}$url({call}),\n    method: \"{primary}\",\n}});\n"
+        "const {local}$route = {signature}: __wayfinder.RouteDefinition<\"{primary}\", {types}> => ({{\n    url: {local}$url({call}),\n    method: \"{primary}\",\n}});\n"
     );
     let mut verbs = Vec::new();
     let mut forms = Vec::new();
     for method in &spec.methods {
         let _ = writeln!(
             source,
-            "const {local}${method} = {signature}: __wayfinder.RouteDefinition<\"{method}\"> => ({{\n    url: {local}$url({call}),\n    method: \"{method}\",\n}});\n"
+            "const {local}${method} = {signature}: __wayfinder.RouteDefinition<\"{method}\", {types}> => ({{\n    url: {local}$url({call}),\n    method: \"{method}\",\n}});\n"
         );
         verbs.push(format!("    {method}: {local}${method},"));
 

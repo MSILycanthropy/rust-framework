@@ -5,11 +5,14 @@
 - [Generating TypeScript](#generating-typescript)
     - [Where files are written](#where-files-are-written)
     - [Keeping files up to date](#keeping-files-up-to-date)
+    - [Reading your handlers](#reading-your-handlers)
+    - [Warnings](#warnings)
 - [Linking to routes](#linking-to-routes)
     - [Route parameters](#route-parameters)
     - [Query strings](#query-strings)
     - [Forms](#forms)
     - [Handlers with several routes](#handlers-with-several-routes)
+    - [Request bodies and responses](#request-bodies-and-responses)
     - [Which handlers are included](#which-handlers-are-included)
 - [Models and enums](#models-and-enums)
 - [Form input](#form-input)
@@ -106,6 +109,32 @@ You may commit the generated files, so your editor always has them. If you do, r
 
 ```shell
 laravel wayfinder:generate --check
+```
+
+<a name="reading-your-handlers"></a>
+### Reading your handlers
+
+Your router only knows each handler by its type, so on its own, Laravel can only recognize arguments it knows exactly, such as `Query<PostFilters>`. To see through wrappers like `Result<Query<PostFilters>, Error>`, and to read request bodies and responses, Laravel reads each handler's signature where it's defined. Call `handlers!` once, in `src/lib.rs`:
+
+```rust
+laravel::wayfinder::handlers!();
+```
+
+Each time you build, Laravel reads your source for every async function in `crate::http::handlers` and the modules under it, and registers it by its path. There's nothing to annotate on your handlers, and nothing to add to your `build.rs`. The registrations always compile, whatever your handlers take and return: when Laravel can't describe a type, `wayfinder:generate` tells you, instead of your build failing. If your handlers live in another module, name it:
+
+```rust
+laravel::wayfinder::handlers!(crate::api::handlers);
+```
+
+Laravel follows your modules as the compiler does, including `#[path]` attributes and raw identifiers, and keeps the `#[cfg]` attributes of each module and handler, so a handler that's compiled out isn't registered. A handler is registered when your crate's root can name it: it's `pub` or `pub(crate)`, and so is every module above it. Laravel skips private handlers, generic handlers, and handlers that take `impl Trait`. Those handlers, and handlers outside the module, still get route functions, typed only by the arguments Laravel recognizes exactly, and `wayfinder:generate` warns that their responses are `unknown`.
+
+<a name="warnings"></a>
+### Warnings
+
+When something can't be described faithfully, `wayfinder:generate` prints a warning naming it: a type that doesn't implement `TypeScript` and became `unknown`, a handler argument or response that Laravel can't read, a `u64` that could grow past what JavaScript reads exactly, or one of your routes that gets no function, such as one whose handler is generic. To fail instead, as a CI check, pass `--strict`:
+
+```shell
+laravel wayfinder:generate --check --strict
 ```
 
 <a name="linking-to-routes"></a>
@@ -219,6 +248,47 @@ feed["/feed.xml"].url(); // "/feed.xml"
 
 When two of the routes share a URI and only differ by method, their keys begin with the methods, such as `"post /posts"`.
 
+<a name="request-bodies-and-responses"></a>
+### Request bodies and responses
+
+When Laravel [reads your handlers](#reading-your-handlers), each handler's export also has a type of the same name, with the body its routes take and the response they send:
+
+```rust
+pub async fn store(Valid(input): Valid<NewPost>) -> Result<(StatusCode, Json<Post>)> {
+    // ...
+}
+```
+
+```ts
+import { store } from "@/wayfinder/http/handlers/posts";
+
+const input: store["body"] = { title: "Hello", tags: [] }; // NewPost
+const post: store["response"] = await response.json(); // Post
+```
+
+`Valid<T>`, `ValidRequest<T>`, and `Json<T>` give the body its type. `Json<T>`, `Created<T>`, and the paginators give the response its type, as do `Result<T, E>` and tuples such as `(StatusCode, T)`. A handler without a body has `never` for its body, text responses are `string`, and redirects, views, and pages are `void`. An argument or response of your own may describe itself by implementing the `Argument` or `Responds` trait from `laravel::wayfinder`.
+
+Each route's definition carries those types too, so a function that sends the request can type both from the definition, without naming either:
+
+```ts
+import type { Method, RouteDefinition, RouteTypes } from "@/wayfinder";
+
+async function request<T extends RouteTypes>(
+    route: RouteDefinition<Method, T>,
+    ...[body]: [T["body"]] extends [never] ? [] : [body: T["body"]]
+): Promise<T["response"]> {
+    const response = await fetch(route.url, {
+        method: route.method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+
+    return response.json();
+}
+
+const post = await request(store(), { title: "Hello", tags: [] }); // takes a NewPost, resolves to a Post
+```
+
 <a name="which-handlers-are-included"></a>
 ### Which handlers are included
 
@@ -226,6 +296,7 @@ Laravel writes a function for each handler that your application's route files r
 
 - Routes that Laravel and your packages register for themselves.
 - Routes that use a closure instead of a handler.
+- Handlers that are generic, trait methods, or defined in another crate than your application's, since TypeScript can't import them by name. Each of these routes is a [warning](#warnings).
 - Routes without a handler, such as redirects and views.
 - Handlers you've marked with `#[laravel::wayfinder(ignore)]`, as described in [Leaving things out](#leaving-things-out).
 
@@ -261,6 +332,8 @@ export type Post = {
     user?: User;
 };
 ```
+
+A relationship's `with_count` and `with_exists` values are optional fields too, such as `user_count?: number` and `user_exists?: boolean`, named with your model's `rename_all` like the relationship itself. Other aggregates, such as `with_sum`, aren't typed.
 
 Your documentation comments are included, so your editor shows them in your frontend too. Fields that hold secrets, such as passwords, must already be hidden from your model's JSON, so they never appear here either.
 
@@ -343,7 +416,19 @@ pub struct DashboardProps {
 }
 ```
 
-When a field holds something Laravel can't describe, its type is `unknown`, with a comment naming the field's Rust type, so your generated files always compile. You may also describe a type yourself by implementing the `TypeScript` trait, which returns its TypeScript type:
+When a field holds something Laravel can't describe, its type is `unknown`, with a comment naming the field's Rust type, so your generated files always compile, and `wayfinder:generate` prints a [warning](#warnings). To describe a single field yourself, give its TypeScript with `#[wayfinder(type = "..")]`:
+
+```rust
+#[derive(Serialize, Wayfinder)]
+pub struct Banner {
+    #[wayfinder(type = "`${number}px`")]
+    pub width: String,
+}
+```
+
+A generic type is declared once with its type parameters, such as `export type Envelope<T> = { .. }`, so a type that holds itself, like a tree, refers to itself by name. When its type parameters have bounds, it's written out wherever it's used instead.
+
+You may also describe a type yourself by implementing the `TypeScript` trait, which returns its TypeScript type:
 
 ```rust
 use laravel::wayfinder::{TypeScript, Types};
@@ -396,8 +481,13 @@ The types always match the JSON your application sends and receives, so when you
 | `#[serde(skip_serializing_if = "..")]` | The field is optional, since it may be missing. |
 | `#[serde(default)]` | In form input, the field is optional. |
 | `#[serde(flatten)]` | The inner value's fields are merged into the outer one. |
-| `#[serde(tag = "..")]`, `#[serde(untagged)]` | The enum has the shape its JSON has, such as `{ type: "linked"; href: string }`. |
-| `#[serde(with = "..")]` | The field is `unknown`, since only your function knows its JSON. |
+| `#[serde(rename_all_fields = "..")]` | The fields of each struct variant have their new names. |
+| `#[serde(tag = "..")]`, `#[serde(untagged)]` | The enum has the shape its JSON has, such as `{ type: "linked"; href: string }`. An untagged variant is its content alone. |
+| `#[serde(transparent)]` | The type is its one field that isn't skipped. |
+| `#[serde(into = "..")]`, `#[serde(from = "..")]` | The type is the one Serde sends, or reads in form input, in its place. |
+| `#[serde(with = "..")]` | The field is `unknown`, since only your function knows its JSON. Describe it with `#[wayfinder(type = "..")]`. |
+
+A Serde attribute that changes your JSON in a way Laravel doesn't follow is a compile error, so your TypeScript never quietly differs from your JSON. Since `#[model]`, `#[laravel::input]`, and `#[laravel::query]` read your attributes before `cfg_attr` is resolved, they also reject `#[cfg_attr(.., serde(..))]`.
 
 <a name="leaving-things-out"></a>
 ## Leaving things out

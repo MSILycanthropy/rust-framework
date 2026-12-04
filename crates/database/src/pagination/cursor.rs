@@ -666,6 +666,25 @@ mod query {
     }
 }
 
+crate::__wayfinder! {
+    impl<T: crate::wayfinder::TypeScript> crate::wayfinder::TypeScript for CursorPaginator<T> {
+        fn typescript(types: &mut crate::wayfinder::Types) -> String {
+            let args = vec![T::typescript(types)];
+            types.declare_generic::<CursorPaginator<()>>(
+                "laravel::pagination::CursorPaginator",
+                "A page of items from `cursor_paginate`.",
+                &["T"],
+                &args,
+                |_| {
+                    "{\n    data: T[];\n    path: string;\n    per_page: number;\n    next_cursor: string | null;\n    \
+                     next_page_url: string | null;\n    prev_cursor: string | null;\n    prev_page_url: string | null;\n}"
+                        .to_owned()
+                },
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

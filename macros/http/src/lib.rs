@@ -6,11 +6,12 @@
 //! - `#[laravel::input]`
 //! - `#[laravel::http::middleware]`
 //! - `laravel::routing::{resource!, debug_handler}`
-//! - `#[laravel::wayfinder(ignore)]`
+//! - `#[laravel::wayfinder(ignore)]` and `laravel::wayfinder::handlers!`
 
 mod auth_page;
 mod authenticatable;
 mod debug_handler;
+mod handlers;
 mod input;
 mod middleware;
 mod policy;
@@ -59,6 +60,11 @@ pub fn query(args: TokenStream, input: TokenStream) -> TokenStream {
         "`#[laravel::query]` goes on a struct with named fields",
         query::expand,
     )
+}
+
+#[proc_macro]
+pub fn handlers(input: TokenStream) -> TokenStream {
+    expand(input, handlers::expand)
 }
 
 #[proc_macro]

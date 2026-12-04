@@ -129,3 +129,51 @@ pub use laravel_rust_http_macros::resource;
 /// }
 /// ```
 pub use laravel_rust_http_macros::debug_handler;
+
+/// Register the handler at `$path` for `wayfinder:generate`, by reading its signature here, where
+/// its types are concrete. `laravel::wayfinder::handlers!()` writes one for each handler;
+/// whatever the handler's types, it compiles, and a type it can't describe is a warning when the
+/// TypeScript is generated.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wayfinder_site {
+    ($path:path) => {
+        $crate::__wayfinder! {
+            const _: () = {
+                #[allow(unused_imports)]
+                use $crate::routing::wayfinder::handlers::__private::{
+                    ByName as _, ByTrait as _, ByTypeId as _, RespondsByName as _, RespondsByTrait as _,
+                };
+
+                fn describe(route: &mut $crate::routing::wayfinder::handlers::Description<'_>) {
+                    let ((a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16), out) =
+                        $crate::routing::wayfinder::handlers::__private::signature(&$path);
+                    (&&&a1).__describe_argument(route);
+                    (&&&a2).__describe_argument(route);
+                    (&&&a3).__describe_argument(route);
+                    (&&&a4).__describe_argument(route);
+                    (&&&a5).__describe_argument(route);
+                    (&&&a6).__describe_argument(route);
+                    (&&&a7).__describe_argument(route);
+                    (&&&a8).__describe_argument(route);
+                    (&&&a9).__describe_argument(route);
+                    (&&&a10).__describe_argument(route);
+                    (&&&a11).__describe_argument(route);
+                    (&&&a12).__describe_argument(route);
+                    (&&&a13).__describe_argument(route);
+                    (&&&a14).__describe_argument(route);
+                    (&&&a15).__describe_argument(route);
+                    (&&&a16).__describe_argument(route);
+                    (&&out).__describe_response(route);
+                }
+
+                $crate::__inventory::submit! {
+                    $crate::routing::wayfinder::handlers::__Site {
+                        handler: || $crate::routing::wayfinder::handlers::__private::type_id_of(&$path),
+                        describe,
+                    }
+                }
+            };
+        }
+    };
+}

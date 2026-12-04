@@ -148,6 +148,10 @@ struct WayfinderGenerate {
     /// Fail when the files are out of date, without writing them, as CI checks committed files.
     #[arg(long)]
     check: bool,
+    /// Fail when something couldn't be described faithfully, such as a type that came out
+    /// `unknown` or a route without a function.
+    #[arg(long)]
+    strict: bool,
 }
 
 #[cfg(feature = "wayfinder")]
@@ -157,13 +161,27 @@ impl WayfinderGenerate {
         use crate::ErrorContext as _;
         use crate::routing::wayfinder::{generate, sync};
 
-        let files = match generate(app.routes(), &app.config().app.base_path) {
-            Ok(files) => files,
+        let generated = match generate(app.routes(), &app.config().app.base_path) {
+            Ok(generated) => generated,
             Err(error) => {
                 console.error(error);
                 return Ok(1);
             }
         };
+        for skipped in &generated.skipped {
+            console.info(format!("Skipped {skipped}."));
+        }
+        for warning in &generated.warnings {
+            console.warn(warning);
+        }
+        if self.strict && !generated.warnings.is_empty() {
+            console.error(format!(
+                "Wayfinder couldn't describe everything faithfully, so `--strict` fails: {} warnings.",
+                generated.warnings.len()
+            ));
+            return Ok(1);
+        }
+        let files = generated.files;
         let changes = sync(&self.path, &files, !self.check)
             .with_context(|| format!("failed to generate TypeScript in `{}`", self.path.display()))?;
 
@@ -211,7 +229,7 @@ fn refresh_wayfinder(app: &Application, console: &mut Console) {
         return;
     }
     let files = match generate(app.routes(), &app.config().app.base_path) {
-        Ok(files) => files,
+        Ok(generated) => generated.files,
         Err(error) => {
             console.warn(format!("Wayfinder couldn't update `{DEFAULT_PATH}`: {error}"));
             return;
