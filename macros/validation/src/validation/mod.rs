@@ -28,7 +28,7 @@ pub(crate) fn expand_input(mut input: DeriveInput, describe_input: bool) -> syn:
             "`#[transform(..)]` goes on individual fields, not the struct",
         ));
     }
-    let Settings { form, authorize } = settings(&input.attrs)?;
+    let Settings { form, authorize, rules } = settings(&input.attrs)?;
     let container = names(&input.attrs)?;
     let Data::Struct(syn::DataStruct {
         fields: Fields::Named(fields),
@@ -387,7 +387,7 @@ pub(crate) fn expand_input(mut input: DeriveInput, describe_input: bool) -> syn:
     };
     let has_transform = !transforms.is_empty();
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let authorize = authorize.map(|authorize| authorize.implementation(&input));
+    let authorize = authorize.map(|authorize| authorize.implementation(&input, rules));
     let description = description
         .map(|options| describe::expand(&input, &options))
         .transpose()?;
@@ -438,7 +438,7 @@ pub(crate) fn expand_input(mut input: DeriveInput, describe_input: bool) -> syn:
 }
 
 pub(crate) fn expand_query(mut input: DeriveInput) -> syn::Result<TokenStream> {
-    let Settings { form, authorize } = settings(&input.attrs)?;
+    let Settings { form, authorize, .. } = settings(&input.attrs)?;
     if form.is_some() || authorize.is_some() {
         return Err(syn::Error::new_spanned(
             &input.ident,
