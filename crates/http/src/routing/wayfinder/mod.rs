@@ -55,34 +55,20 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
         .into_iter()
         .map(|ignored| ignored.handler)
         .collect();
-    let routes: Vec<&RouteInfo> = table.iter().collect();
-
-    let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<usize>>> = BTreeMap::new();
-    for (handler, indexes) in &table.handlers {
-        // A closure's path is the compiler's name for it, which no frontend could import...
-        if handler.name.contains("{{closure}}") || handler.name.contains('<') || ignored.contains(handler.name) {
+    let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<&RouteInfo>>> = BTreeMap::new();
+    for route in table.iter() {
+        let handler = route.handler.as_str();
+        if route.application != handler.split("::").next() || handler.contains("{{closure}}") || handler.contains('<') || ignored.contains(handler) {
             continue;
         }
-        let Some((module, function)) = handler.name.rsplit_once("::") else {
+        let Some((module, function)) = handler.rsplit_once("::") else {
             continue;
         };
-        // Only the application's handlers, registered by its route files: the framework's and
-        // packages' routes aren't the application's to call...
-        let owner = handler.name.split("::").next();
-        let mut indexes: Vec<usize> = indexes
-            .iter()
-            .copied()
-            .filter(|&index| table.applications[index] == owner)
-            .collect();
-        if indexes.is_empty() {
-            continue;
-        }
-        indexes.sort_unstable();
-        modules.entry(module).or_default().insert(function, indexes);
+        modules.entry(module).or_default().entry(function).or_default().push(route);
     }
     // A channel's function is named after its handler, as a route's is...
     let mut channel_modules: BTreeMap<&str, BTreeMap<&str, Vec<&ChannelInfo>>> = BTreeMap::new();
-    for (channel, application) in &table.channels {
+    for channel in &table.channels {
         let handler = channel.handler;
         if handler.contains("{{closure}}") || handler.contains('<') || ignored.contains(handler) {
             continue;
@@ -90,9 +76,6 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
         let Some((module, function)) = handler.rsplit_once("::") else {
             continue;
         };
-        if *application != handler.split("::").next() {
-            continue;
-        }
         channel_modules
             .entry(module)
             .or_default()
@@ -111,10 +94,10 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
     for (module, functions) in &modules {
         let mut specs_of = Vec::new();
         let mut exports = Vec::new();
-        for (function, indexes) in functions {
-            let specs: Vec<Spec> = indexes
+        for (function, routes) in functions {
+            let specs: Vec<Spec> = routes
                 .iter()
-                .map(|&index| Spec::of(routes[index], &table.arguments[index], &registry, &mut types))
+                .map(|route| Spec::of(route, &route.extractors, &registry, &mut types))
                 .collect();
             let name = safe(function);
             exports.push(name);
@@ -277,7 +260,7 @@ fn events(types: &mut Types) -> Result<BTreeMap<String, String>, String> {
 /// The parameters of a channel's name, typed by its handler's arguments as a route's are.
 fn channel_params(channel: &ChannelInfo, registry: &HashMap<TypeId, &__Argument>, types: &mut Types) -> Vec<Param> {
     let roles: Vec<__Role> = channel
-        .arguments
+        .extractors
         .iter()
         .filter_map(|id| registry.get(id))
         .map(|argument| (argument.describe)(types))

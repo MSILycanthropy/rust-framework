@@ -6,6 +6,8 @@
 use std::ops::{Add, Sub};
 use std::panic::Location;
 
+use futures_util::future::BoxFuture;
+
 use super::lifecycle::{Changes, Draft, Updated, fire};
 use super::loaded::Slot;
 use super::morph::{IntoMorph, MorphField, MorphSlot};
@@ -14,7 +16,6 @@ use super::write::{Assignments, FillValue, key_of};
 use super::{Column, ColumnsOf, Fill, ForeignKey, Model};
 use crate::Result;
 use crate::db::{Builder, Condition, Expr, IntoExpr, Value, Values, col};
-use futures_util::future::BoxFuture;
 
 /// The builder that the setters of `#[model]`'s update builders write into.
 ///
@@ -235,7 +236,9 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             let mut updated = model.clone();
             let mut set = Vec::new();
             for value in values.resolve().await? {
-                set.push(value.column());
+                if !arithmetic.is_empty() {
+                    value.columns(&mut set);
+                }
                 value.apply(&mut updated);
             }
             for parent in parents {

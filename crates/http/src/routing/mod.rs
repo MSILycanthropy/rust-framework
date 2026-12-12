@@ -45,7 +45,9 @@ pub use self::params::parse as parse_params;
 #[doc(hidden)]
 pub use self::resource::{__AddAction, __Missing, __Probe, __SkipAction};
 pub use self::resource::{Action, Actions, Resource, ResourceRoutes};
-pub(crate) use self::router::{ChannelInfo, Target};
+#[cfg(feature = "wayfinder")]
+pub(crate) use self::router::ChannelInfo;
+pub(crate) use self::router::Target;
 pub use self::router::{Route, RouteGroup, Router};
 #[doc(hidden)]
 pub use self::table::Group;

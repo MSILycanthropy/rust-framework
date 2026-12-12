@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -12,7 +13,6 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::config::broadcasting::ConnectionConfig;
 use crate::http::Request;
-use crate::routing::ChannelInfo;
 
 /// A presence channel subscriber's identity: an ID, plus information that the channel's other
 /// subscribers see. A [`Channels::presence`] handler returns it.
@@ -71,11 +71,10 @@ struct Route {
     kind: Kind,
     pattern: String,
     segments: Vec<Segment>,
-    authorize: Authorize,
-    /// The path of the handler, such as `app::routes::channels::order`.
+    extractors: Arc<[TypeId]>,
+    #[cfg(feature = "wayfinder")]
     handler: &'static str,
-    /// The types of the handler's arguments.
-    arguments: Vec<std::any::TypeId>,
+    authorize: Authorize,
 }
 
 /// The handlers that decide who may subscribe to private and presence channels.
@@ -143,10 +142,10 @@ impl Channels {
         H: ChannelHandler<T, bool>,
         T: 'static,
     {
-        self.register(
+        self.register::<H>(
             Kind::Private,
             pattern,
-            (std::any::type_name::<H>(), H::__arguments()),
+            H::extractors(),
             Arc::new(move |request| {
                 let handler = handler.clone();
                 Box::pin(async move {
@@ -174,10 +173,10 @@ impl Channels {
         H: ChannelHandler<T, Option<Member>>,
         T: 'static,
     {
-        self.register(
+        self.register::<H>(
             Kind::Presence,
             pattern,
-            (std::any::type_name::<H>(), H::__arguments()),
+            H::extractors(),
             Arc::new(move |request| {
                 let handler = handler.clone();
                 Box::pin(async move {
@@ -199,13 +198,7 @@ impl Channels {
     }
 
     #[track_caller]
-    fn register(
-        &mut self,
-        kind: Kind,
-        pattern: &str,
-        (handler, arguments): (&'static str, Vec<std::any::TypeId>),
-        authorize: Authorize,
-    ) -> &mut Self {
+    fn register<H>(&mut self, kind: Kind, pattern: &str, extractors: Arc<[TypeId]>, authorize: Authorize) -> &mut Self {
         assert!(
             !self
                 .routes
@@ -238,24 +231,12 @@ impl Channels {
             kind,
             pattern: pattern.to_owned(),
             segments,
+            extractors,
+            #[cfg(feature = "wayfinder")]
+            handler: std::any::type_name::<H>(),
             authorize,
-            handler,
-            arguments,
         });
         self
-    }
-
-    /// The channels, for `wayfinder:generate`.
-    fn info(&self) -> Vec<ChannelInfo> {
-        self.routes
-            .iter()
-            .map(|route| ChannelInfo {
-                presence: route.kind == Kind::Presence,
-                pattern: route.pattern.clone(),
-                handler: route.handler,
-                arguments: route.arguments.clone(),
-            })
-            .collect()
     }
 
     async fn authorize(self, raw: axum::extract::Request) -> Result<Response> {
@@ -281,15 +262,12 @@ impl Channels {
             .ok_or_else(|| crate::abort(403))?;
         let config = crate::config();
         let connection = self.connection.as_ref().unwrap_or(&config.broadcasting.default);
-        let settings = match config
-            .broadcasting
-            .connection(connection)
-            .map_err(|error| crate::error::fail(error))?
-        {
-            ConnectionConfig::Reverb(settings) => settings,
-            ConnectionConfig::Log | ConnectionConfig::Discard => return Err(crate::abort(403)),
-            _ => unreachable!("every broadcast connection the configuration defines is handled above"),
-        };
+        let settings =
+            match super::connection(&config.broadcasting, connection).map_err(|error| crate::error::fail(error))? {
+                ConnectionConfig::Reverb(settings) => settings,
+                ConnectionConfig::Log | ConnectionConfig::Discard => return Err(crate::abort(403)),
+                _ => unreachable!("every broadcast connection the configuration defines is handled above"),
+            };
         let socket = socket.to_owned();
         let wire = wire.to_owned();
         let mut current = request
@@ -297,6 +275,7 @@ impl Channels {
             .expect("channels run as a route's handler")
             .clone();
         current.params = captures;
+        current.extractors = Some(Arc::clone(&route.extractors));
         let mut raw = request.into_http();
         raw.extensions_mut().insert(current);
         let member = match (route.authorize)(raw).await {
@@ -317,7 +296,7 @@ impl Channels {
 }
 
 /// The kind and name of the channel a subscription asks to join. Only private and presence
-/// channels need authorization, and encrypted channels aren't supported, so others are forbidden...
+/// channels need authorization, and encrypted channels aren't supported, so others are forbidden.
 fn requested_channel(wire: &str) -> Result<(Kind, &str)> {
     let (kind, name, channel) = if wire.starts_with("private-encrypted-") {
         return Err(crate::abort(403));
@@ -350,8 +329,8 @@ impl Route {
 }
 
 impl crate::routing::Handler<(Channels,)> for Channels {
-    fn into_method_router(self, filter: axum::routing::MethodFilter) -> axum::routing::MethodRouter {
-        axum::routing::on(filter, self)
+    fn into_method_router(self, filter: axum::routing::MethodFilter) -> (axum::routing::MethodRouter, Arc<[TypeId]>) {
+        (axum::routing::on(filter, self), Arc::from([]))
     }
 }
 
@@ -374,10 +353,8 @@ impl Handler<(Channels,), ()> for Channels {
 pub trait ChannelHandler<T, D>: Clone + Send + Sync + 'static {
     fn call(self, request: axum::extract::Request) -> BoxFuture<'static, std::result::Result<D, Response>>;
 
-    /// The types of the handler's arguments, which tell `wayfinder:generate` about its channel's
-    /// parameters.
-    fn __arguments() -> Vec<std::any::TypeId> {
-        Vec::new()
+    fn extractors() -> Arc<[TypeId]> {
+        Arc::from([])
     }
 }
 
@@ -457,8 +434,8 @@ macro_rules! channel_handler {
                 })
             }
 
-            fn __arguments() -> Vec<std::any::TypeId> {
-                vec![$(std::any::TypeId::of::<$part>(),)* std::any::TypeId::of::<$last>()]
+            fn extractors() -> Arc<[TypeId]> {
+                Arc::from([$(TypeId::of::<$part>(),)* TypeId::of::<$last>()])
             }
         }
     };
@@ -482,8 +459,8 @@ where
         })
     }
 
-    fn __arguments() -> Vec<std::any::TypeId> {
-        vec![std::any::TypeId::of::<A>()]
+    fn extractors() -> Arc<[TypeId]> {
+        Arc::from([TypeId::of::<A>()])
     }
 }
 
@@ -512,15 +489,19 @@ impl crate::routing::Routing {
     /// channel that no handler's pattern matches with a `403`. To use a custom path, middleware, or
     /// connection, register [`Channels`] as an ordinary `POST` handler instead.
     pub fn channels<F: FnOnce(&mut Channels) + 'static>(&mut self, register: F) -> &mut Self {
-        // Registered as the application's own route file, so `wayfinder:generate` writes its
-        // channels...
         self.web_of::<F>(move |routes| {
             let mut channels = Channels::default();
             register(&mut channels);
-            let info = channels.info();
-            let route = routes.post("/broadcasting/auth", channels);
-            route.channels = info;
-            route.scope_bindings();
+            #[cfg(feature = "wayfinder")]
+            let info = channels.routes.iter().map(|route| crate::routing::ChannelInfo {
+                presence: route.kind == Kind::Presence,
+                pattern: route.pattern.clone(),
+                handler: route.handler,
+                extractors: Arc::clone(&route.extractors),
+            }).collect();
+            let route = routes.post("/broadcasting/auth", channels).scope_bindings();
+            #[cfg(feature = "wayfinder")]
+            { route.channels = info; }
         })
     }
 }

@@ -1,14 +1,18 @@
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::panic::Location;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{FromRequestParts, RawPathParams};
 use axum::response::IntoResponse;
 use axum::routing::{MethodFilter, MethodRouter};
 use futures_util::future::BoxFuture;
-use http::{Method, StatusCode};
+use http::Method;
 use indexmap::IndexMap;
 use serde::Serialize;
 use tower::ServiceExt;
@@ -41,10 +45,11 @@ pub enum Group {
 pub struct CurrentRoute {
     route: Arc<RouteIdentity>,
     pub(crate) params: Vec<(String, String)>,
+    pub(crate) extractors: Option<Arc<[TypeId]>>,
 }
 
 #[derive(Debug)]
-struct RouteIdentity {
+pub(super) struct RouteIdentity {
     handler: Option<HandlerId>,
     handler_name: String,
     uri: Arc<str>,
@@ -53,6 +58,7 @@ struct RouteIdentity {
     head: Option<Arc<Head>>,
     scoped_bindings: ScopedBindings,
     fields: Vec<(String, String)>,
+    extractors: Arc<[TypeId]>,
     location: &'static Location<'static>,
 }
 
@@ -115,6 +121,15 @@ impl CurrentRoute {
         &self.params
     }
 
+    pub(super) fn with_from_parts<R>(parts: &http::request::Parts, f: impl FnOnce(&Self) -> R) -> Option<R> {
+        if let Some(route) = parts.extensions.get::<Self>() {
+            return Some(f(route));
+        }
+
+        let from_context = Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()?;
+        from_context.downcast_ref::<Self>().map(f)
+    }
+
     pub(crate) fn group(&self) -> Option<Group> {
         self.route.group
     }
@@ -140,6 +155,11 @@ impl CurrentRoute {
             .find(|(parameter, _)| parameter == name)
             .map(|(_, field)| field.as_str())
     }
+
+    /// The `TypeId`s of the extractors declared on the route's handler.
+    pub(crate) fn extractors(&self) -> &Arc<[TypeId]> {
+        self.extractors.as_ref().unwrap_or(&self.route.extractors)
+    }
 }
 
 /// A route as `route:list` shows it, from a [`RouteTable`].
@@ -158,6 +178,12 @@ pub struct RouteInfo {
     pub handler: String,
     /// The type names of the route's middleware, outermost first.
     pub middleware: Vec<String>,
+    #[cfg(feature = "wayfinder")]
+    #[serde(skip)]
+    pub(super) extractors: Arc<[TypeId]>,
+    #[cfg(feature = "wayfinder")]
+    #[serde(skip)]
+    pub(super) application: Option<&'static str>,
 }
 
 /// The application's routes, including fallbacks, from
@@ -165,15 +191,9 @@ pub struct RouteInfo {
 #[derive(Debug, Default)]
 pub struct RouteTable {
     routes: Vec<RouteInfo>,
-    /// The types of each route's handler arguments, in the order of `routes`.
-    pub(crate) arguments: Vec<Vec<std::any::TypeId>>,
-    /// The application's crate for each route that one of its route files registered, in the
-    /// order of `routes`.
-    pub(crate) applications: Vec<Option<&'static str>>,
-    /// The broadcast channels that the routes authorize, with the application's crate when one of
-    /// its route files registered them.
-    pub(crate) channels: Vec<(super::ChannelInfo, Option<&'static str>)>,
-    pub(crate) handlers: HashMap<HandlerId, Vec<usize>>,
+    #[cfg(feature = "wayfinder")]
+    pub(super) channels: Vec<super::ChannelInfo>,
+    handlers: HashMap<HandlerId, Vec<usize>>,
     /// For each name that a template's `route("..")` accepts, the handlers it can mean.
     names: HashMap<&'static str, Vec<HandlerId>>,
 }
@@ -220,6 +240,10 @@ impl RouteTable {
             uri: route.uri.clone(),
             domain: route.domain.clone(),
             handler: route.target.to_string(),
+            #[cfg(feature = "wayfinder")]
+            extractors: Arc::clone(&route.extractors),
+            #[cfg(feature = "wayfinder")]
+            application: route.target.handler().and(route.application),
             middleware: group_middleware
                 .names()
                 .chain(route.middleware.names())
@@ -236,13 +260,13 @@ impl RouteTable {
             self.handlers.entry(handler).or_default().push(self.routes.len());
         }
         self.routes.push(info);
-        self.arguments.push(route.arguments.clone());
-        self.applications.push(route.application);
+        #[cfg(feature = "wayfinder")]
         self.channels.extend(
             route
                 .channels
                 .iter()
-                .map(|channel| (channel.clone(), route.application)),
+                .filter(|channel| channel.handler.split("::").next() == route.application)
+                .cloned(),
         );
     }
 
@@ -252,24 +276,18 @@ impl RouteTable {
             return self.destination(*handler, params, origin);
         }
 
-        // No handler or several: look again, in order, to explain which.
-        let ends_with = |handler: &str, name: &str| {
-            handler == name || handler.strip_suffix(name).is_some_and(|parent| parent.ends_with("::"))
-        };
+        // No handler or several: look again, in order, to explain which...
         let mut handlers: Vec<HandlerId> = self.handlers.keys().copied().collect();
         handlers.sort_unstable_by_key(|handler| handler.name);
 
-        let matches: Vec<_> = handlers
-            .iter()
-            .filter(|handler| ends_with(handler.name, name))
-            .collect();
+        let matches: Vec<_> = handlers.iter().filter(|handler| is_named(handler.name, name)).collect();
         match matches.as_slice() {
             [handler] => self.destination(**handler, params, origin),
             [] => {
                 let last = name.rsplit("::").next().unwrap_or(name);
                 let similar: Vec<String> = handlers
                     .iter()
-                    .filter(|handler| ends_with(handler.name, last))
+                    .filter(|handler| is_named(handler.name, last))
                     .map(|handler| format!("`{}`", handler.name))
                     .collect();
                 let hint = if similar.is_empty() {
@@ -375,6 +393,12 @@ fn names(handler: &'static str) -> impl Iterator<Item = &'static str> {
     std::iter::once(handler).chain(starts.map(move |start| &handler[start..]))
 }
 
+/// Whether `name` is one of the [`names`] of `handler`.
+#[cfg(any(feature = "minijinja", test))]
+fn is_named(handler: &str, name: &str) -> bool {
+    handler == name || handler.strip_suffix(name).is_some_and(|parent| parent.ends_with("::"))
+}
+
 #[derive(Debug)]
 pub struct Destination {
     pub origin: String,
@@ -382,7 +406,6 @@ pub struct Destination {
 }
 
 impl Destination {
-    #[doc(hidden)]
     pub fn url(self) -> String {
         let path = self
             .path
@@ -507,62 +530,50 @@ impl<B> std::fmt::Debug for Serving<B> {
 /// A response boundary layer that can wrap both bare routes (when middleware sit around them) and
 /// `limits::EnforceService<Route>` directly (for routes with no group or route middleware).
 pub trait BoundaryLayer:
-    tower::Layer<axum::routing::Route, Service = Self::RouteService>
-    + tower::Layer<limits::EnforceService<axum::routing::Route>, Service = Self::EnforcedService>
+    tower::Layer<axum::routing::Route, Service: RouteService>
+    + tower::Layer<limits::EnforceService<axum::routing::Route>, Service: RouteService>
     + Clone
     + Send
     + Sync
     + 'static
 {
-    type RouteService: tower::Service<
-            axum::extract::Request,
-            Response = axum::response::Response,
-            Error = std::convert::Infallible,
-            Future: Send + 'static,
-        > + Clone
-        + Send
-        + Sync
-        + 'static;
-    type EnforcedService: tower::Service<
-            axum::extract::Request,
-            Response = axum::response::Response,
-            Error = std::convert::Infallible,
-            Future: Send + 'static,
-        > + Clone
-        + Send
-        + Sync
-        + 'static;
 }
 
-impl<B, S1, S2> BoundaryLayer for B
-where
-    B: tower::Layer<axum::routing::Route, Service = S1>
-        + tower::Layer<limits::EnforceService<axum::routing::Route>, Service = S2>
+impl<B> BoundaryLayer for B where
+    B: tower::Layer<axum::routing::Route, Service: RouteService>
+        + tower::Layer<limits::EnforceService<axum::routing::Route>, Service: RouteService>
         + Clone
         + Send
         + Sync
-        + 'static,
-    S1: tower::Service<
-            axum::extract::Request,
-            Response = axum::response::Response,
-            Error = std::convert::Infallible,
-            Future: Send + 'static,
-        > + Clone
-        + Send
-        + Sync
-        + 'static,
-    S2: tower::Service<
-            axum::extract::Request,
-            Response = axum::response::Response,
-            Error = std::convert::Infallible,
-            Future: Send + 'static,
-        > + Clone
-        + Send
-        + Sync
-        + 'static,
+        + 'static
 {
-    type RouteService = S1;
-    type EnforcedService = S2;
+}
+
+/// A service that a route's layers wrap: it answers every request with a response.
+pub trait RouteService:
+    tower::Service<
+        axum::extract::Request,
+        Response = axum::response::Response,
+        Error = Infallible,
+        Future: Send + 'static,
+    > + Clone
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<S> RouteService for S where
+    S: tower::Service<
+            axum::extract::Request,
+            Response = axum::response::Response,
+            Error = Infallible,
+            Future: Send + 'static,
+        > + Clone
+        + Send
+        + Sync
+        + 'static
+{
 }
 
 /// Validate the routes, check that the health check at `health` hides none of them, and compile
@@ -659,40 +670,42 @@ fn compile_host<B: BoundaryLayer>(
         .map_err(|error| vec![format!("domain `{}`: {error}", pattern.unwrap_or_default())])?;
 
     let mut problems = Vec::new();
-    let mut routes_by_path: IndexMap<String, Vec<(&Method, usize, &Route)>> = IndexMap::new();
-    let mut route_paths = Vec::new();
-    for (order, route) in &routes.routes {
+    let mut by_method: IndexMap<&Method, IndexMap<String, usize>> = IndexMap::new();
+    for (index, (_, route)) in routes.routes.iter().enumerate() {
         let Some(paths) = check(route, domain.as_ref(), &mut problems) else {
             continue;
         };
-        for path in &paths {
-            let seen = routes_by_path.entry(path.clone()).or_default();
+        for path in paths {
             for method in &route.methods {
-                if let Some((_, _, other)) = seen.iter().find(|(seen, ..)| *seen == method) {
+                if let Some(other) = by_method.entry(method).or_default().insert(path.clone(), index) {
                     problems.push(format!(
                         "`{method} {}` is registered twice: by {} and by {}",
-                        route.uri, other.target, route.target
+                        route.uri, routes.routes[other].1.target, route.target
                     ));
                 }
             }
-            seen.extend(route.methods.iter().map(|method| (method, *order, route)));
         }
-        route_paths.push((route, paths));
     }
 
-    let mut paths = matchit::Router::new();
-    for (path, routes) in routes_by_path {
-        let (_, _, first) = routes[0];
-        let methods = routes
-            .into_iter()
-            .map(|(method, order, _)| (method.clone(), order))
-            .collect();
-        if let Err(error) = paths.insert(path, methods) {
-            problems.push(format!(
-                "`{}` ({}) can't be registered: {error}",
-                first.uri, first.target
-            ));
+    let mut trees = Vec::new();
+    for by_path in by_method.values() {
+        let mut tree = matchit::Router::new();
+        for (path, &index) in by_path {
+            let (order, route) = &routes.routes[index];
+            let api = (route.group == Some(Group::Api)).then(|| identity(route));
+            let matched = super::dispatch::RouteMatch {
+                order: *order,
+                pattern: path.as_str().into(),
+                api,
+            };
+            if let Err(error) = tree.insert(path, matched) {
+                let problem = format!("`{}` ({}) can't be registered: {error}", route.uri, route.target);
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
         }
+        trees.push(tree);
     }
 
     let mut fallbacks = matchit::Router::new();
@@ -718,19 +731,29 @@ fn compile_host<B: BoundaryLayer>(
         return Err(problems);
     }
 
+    let compiled: Vec<_> = routes
+        .routes
+        .iter()
+        .map(|(_, route)| compile_route(route, middleware, serving))
+        .collect();
+    let methods = by_method
+        .into_iter()
+        .zip(trees)
+        .map(|((method, by_path), paths)| super::dispatch::MethodRoutes {
+            method: method.clone(),
+            paths,
+            router: by_path.into_iter().fold(axum::Router::new(), |router, (path, index)| {
+                router.route(&path, compiled[index].clone())
+            }),
+        })
+        .collect();
+
     Ok(super::dispatch::HostRoutes {
         domain,
-        paths,
+        methods,
         fallbacks,
         root_fallback,
-        router: compile_paths(
-            route_paths,
-            fallback_paths,
-            middleware,
-            serving,
-            public_path,
-            Arc::clone(assets),
-        ),
+        fallback: compile_fallback(fallback_paths, middleware, serving, public_path, Arc::clone(assets)),
     })
 }
 
@@ -745,43 +768,13 @@ fn group_middleware(route: &Route, middleware: &MiddlewareConfig) -> MiddlewareG
     group.without(&route.excluded)
 }
 
-fn compile_paths<B: BoundaryLayer>(
-    routes: Vec<(&Route, Vec<String>)>,
+fn compile_fallback<B: BoundaryLayer>(
     fallbacks: Vec<(&Route, Vec<String>)>,
     middleware: &MiddlewareConfig,
     serving: &Serving<B>,
     public_path: &Path,
     assets: Arc<Assets>,
-) -> axum::Router {
-    let mut by_path: IndexMap<String, (MethodRouter, Option<&Route>)> = IndexMap::new();
-
-    for (route, paths) in routes {
-        let compiled = compile_route(route, middleware, serving);
-
-        for path in paths {
-            let (method_router, api_route) = by_path.entry(path).or_default();
-            *method_router = std::mem::take(method_router).merge(compiled.clone());
-            if route.group == Some(Group::Api) {
-                api_route.get_or_insert(route);
-            }
-        }
-    }
-
-    let mut router = axum::Router::new();
-    for (path, (method_router, api_route)) in by_path {
-        // A path with an API route answers other methods for that route, so its `405` is JSON...
-        let method_router = match api_route {
-            Some(route) => {
-                method_router.fallback_service(axum::routing::any(method_not_allowed).layer(WithCurrentRoute {
-                    route: identity(route),
-                    limits: Limits::default(),
-                }))
-            }
-            None => method_router,
-        };
-        router = router.route(&path, method_router);
-    }
-
+) -> MethodRouter {
     let mut fallback = axum::Router::new();
     let mut root_fallback = None;
     for (route, paths) in fallbacks {
@@ -803,30 +796,19 @@ fn compile_paths<B: BoundaryLayer>(
         .call_fallback_on_method_not_allowed(true)
         .fallback(ServeAssets { assets, fallback });
 
-    router
-        .fallback_service(axum::routing::any(move |request: axum::extract::Request| {
-            let static_files = static_files.clone();
-            async move {
-                match unmatched(request).await {
-                    Ok(response) => response,
-                    Err(request) => static_files
-                        .oneshot(request)
-                        .await
-                        .expect("file serving is infallible")
-                        .into_response(),
-                }
+    axum::routing::any(move |request: axum::extract::Request| {
+        let static_files = static_files.clone();
+        async move {
+            match unmatched(request).await {
+                Ok(response) => response,
+                Err(request) => static_files
+                    .oneshot(request)
+                    .await
+                    .expect("file serving is infallible")
+                    .into_response(),
             }
-        }))
-        .method_not_allowed_fallback(method_not_allowed)
-}
-
-/// Axum adds `Allow`, and `OPTIONS` returns it with a successful response instead of a `405`.
-async fn method_not_allowed(method: Method) -> axum::response::Response {
-    if method == Method::OPTIONS {
-        StatusCode::OK.into_response()
-    } else {
-        abort(405).into_response()
-    }
+        }
+    })
 }
 
 pub(super) async fn not_found() -> Error {
@@ -843,6 +825,7 @@ fn identity(route: &Route) -> Arc<RouteIdentity> {
         head: (!route.head.is_empty()).then(|| Arc::new(route.head.clone())),
         scoped_bindings: route.scoped_bindings,
         fields: super::pattern::fields(&route.uri),
+        extractors: Arc::clone(&route.extractors),
         location: route.location,
     })
 }
@@ -854,9 +837,8 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     let limits = route.middleware.limits().or(group_middleware.limits());
     let is_fallback = matches!(route.target, Target::Fallback(_));
 
-    // When a route has no group or route middleware (the common case for API routes), fuse
-    // `WithCurrentRoute`, `ResponseBoundary`, and `limits::Enforce` into one `.route_layer(...)`
-    // so Axum doesn't erase each layer into a separate boxed `Route`.
+    // Without group or route middleware, as API routes usually are, one `route_layer` holds all three...
+    // layers, so Axum doesn't box each into its own `Route`...
     if route.middleware.is_empty() && group_middleware.is_empty() && !is_fallback {
         return route.handler.clone().route_layer(
             tower::ServiceBuilder::new()
@@ -879,7 +861,7 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
         limits,
     };
 
-    // A fallback's other methods skip its middleware but keep its route, so a `404` under the API
+    // A fallback's other methods skip its middleware but keep its route, so a `404` under the API...
     // prefix renders as JSON...
     if is_fallback {
         handler.fallback(not_found).layer(current_route)
@@ -904,7 +886,8 @@ impl<S> tower::Layer<S> for WithCurrentRoute {
             Arc::new(CurrentRoute {
                 route: Arc::clone(&self.route),
                 params: Vec::new(),
-            }) as Arc<dyn std::any::Any + Send + Sync>
+                extractors: None,
+            }) as Arc<dyn Any + Send + Sync>
         });
         WithCurrentRouteService {
             inner,
@@ -922,26 +905,26 @@ struct WithCurrentRouteService<S> {
     route: Arc<RouteIdentity>,
     limits: Limits,
     has_path_params: bool,
-    static_current_route: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    static_current_route: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 enum WithCurrentRouteFuture<F> {
     Immediate(Option<axum::response::Response>),
     Ready(F),
-    WithParams(futures_util::future::BoxFuture<'static, Result<axum::response::Response, std::convert::Infallible>>),
+    WithParams(BoxFuture<'static, Result<axum::response::Response, Infallible>>),
 }
 
 impl<F> Future for WithCurrentRouteFuture<F>
 where
-    F: Future<Output = Result<axum::response::Response, std::convert::Infallible>>,
+    F: Future<Output = Result<axum::response::Response, Infallible>>,
 {
-    type Output = Result<axum::response::Response, std::convert::Infallible>;
+    type Output = Result<axum::response::Response, Infallible>;
 
-    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         // SAFETY: inner futures are structurally pinned and never moved out of `self`.
         match unsafe { self.get_unchecked_mut() } {
-            Self::Immediate(resp) => std::task::Poll::Ready(Ok(resp.take().expect("polled after completion"))),
-            Self::Ready(fut) => unsafe { std::pin::Pin::new_unchecked(fut) }.poll(cx),
+            Self::Immediate(resp) => Poll::Ready(Ok(resp.take().expect("polled after completion"))),
+            Self::Ready(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
             Self::WithParams(fut) => fut.as_mut().poll(cx),
         }
     }
@@ -949,17 +932,17 @@ where
 
 impl<S> tower::Service<axum::extract::Request> for WithCurrentRouteService<S>
 where
-    S: tower::Service<axum::extract::Request, Response = axum::response::Response, Error = std::convert::Infallible>
+    S: tower::Service<axum::extract::Request, Response = axum::response::Response, Error = Infallible>
         + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
 {
     type Response = axum::response::Response;
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
     type Future = WithCurrentRouteFuture<S::Future>;
 
-    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
@@ -996,11 +979,11 @@ where
     }
 }
 
-fn attach_current_route(
+pub(super) fn attach_current_route(
     parts: &mut http::request::Parts,
     route: Arc<RouteIdentity>,
     params: Vec<(String, String)>,
-    static_current_route: Option<&Arc<dyn std::any::Any + Send + Sync>>,
+    static_current_route: Option<&Arc<dyn Any + Send + Sync>>,
     limits: Limits,
 ) -> Option<axum::response::Response> {
     // Before the route's middleware run, so pages, logs, and errors they render see the route's metadata...
@@ -1015,6 +998,7 @@ fn attach_current_route(
                 None => Arc::new(CurrentRoute {
                     route: Arc::clone(&route),
                     params: params.take().unwrap_or_default(),
+                    extractors: None,
                 }),
             };
             request.set_current_route(current);
@@ -1027,17 +1011,15 @@ fn attach_current_route(
     if let Some(span) = parts.extensions.get::<crate::foundation::telemetry::RequestSpan>() {
         span.0.record("route", route.uri.as_ref());
         span.0.record("http.route", route.uri.as_ref());
-        #[cfg(feature = "opentelemetry")]
-        {
-            let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
-            crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
-        }
+        let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
+        crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
     }
     if !recorded {
         parts.extensions.insert(crate::container::RouteLocation(route.location));
         parts.extensions.insert(CurrentRoute {
             route,
             params: params.take().unwrap_or_default(),
+            extractors: None,
         });
     }
     if !limits.is_empty() {
@@ -1056,7 +1038,7 @@ async fn with_current_route<S>(
     limits: Limits,
 ) -> axum::response::Response
 where
-    S: tower::Service<axum::extract::Request, Response = axum::response::Response, Error = std::convert::Infallible>,
+    S: tower::Service<axum::extract::Request, Response = axum::response::Response, Error = Infallible>,
 {
     let (mut parts, body) = request.into_parts();
     let mut params: Vec<_> = match RawPathParams::from_request_parts(&mut parts, &()).await {
@@ -1213,9 +1195,6 @@ mod tests {
     #[case::ending_in_a_separator("app::")]
     #[case::non_ascii("app::café::show")]
     fn a_handler_is_named_by_each_end_of_its_path_after_a_separator(#[case] handler: &'static str) {
-        // The rule `destination_named` still uses to explain a name that matches no handler, or several.
-        let ends_with =
-            |name: &str| handler == name || handler.strip_suffix(name).is_some_and(|parent| parent.ends_with("::"));
         let names: Vec<_> = names(handler).collect();
         let mut distinct = names.clone();
         distinct.sort_unstable();
@@ -1226,7 +1205,11 @@ mod tests {
         for &start in &boundaries {
             for &end in boundaries.iter().filter(|&&end| end >= start) {
                 let name = &handler[start..end];
-                assert_eq!(names.contains(&name), ends_with(name), "`{name}` of `{handler}`");
+                assert_eq!(
+                    names.contains(&name),
+                    is_named(handler, name),
+                    "`{name}` of `{handler}`"
+                );
             }
         }
     }

@@ -1,11 +1,12 @@
 use std::any::TypeId;
 use std::fmt;
 use std::panic::Location;
+use std::sync::Arc;
 
-use super::handler::{Handler, HandlerId};
 use axum::routing::{MethodFilter, MethodRouter};
 use http::{Method, StatusCode};
 
+use super::handler::{Handler, HandlerId};
 use super::redirect;
 use super::resource::{Resource, ResourceRoutes};
 use super::table::{CurrentRoute, Group};
@@ -385,8 +386,10 @@ impl Router {
         H: Handler<T>,
         T: 'static,
     {
-        let handler =
-            method_filter(methods).map_or_else(MethodRouter::new, |filter| handler.into_method_router(filter));
+        let (handler, extractors) = method_filter(methods).map_or_else(
+            || (MethodRouter::new(), Arc::from([])),
+            |filter| handler.into_method_router(filter),
+        );
 
         Route {
             methods: methods.to_vec(),
@@ -399,10 +402,11 @@ impl Router {
             excluded: self.attributes.excluded.clone(),
             scoped_bindings: self.attributes.scoped_bindings,
             target,
-            arguments: H::__arguments(),
+            #[cfg(feature = "wayfinder")]
             channels: Vec::new(),
             problem: None,
             handler,
+            extractors,
             location: Location::caller(),
         }
     }
@@ -555,25 +559,25 @@ pub struct Route {
     pub(crate) excluded: Vec<TypeId>,
     pub(crate) scoped_bindings: ScopedBindings,
     pub(crate) target: Target,
-    /// The types of the handler's arguments, for `wayfinder:generate`.
-    pub(crate) arguments: Vec<TypeId>,
     /// The broadcast channels that the route authorizes, for `wayfinder:generate`.
+    #[cfg(feature = "wayfinder")]
     pub(crate) channels: Vec<ChannelInfo>,
     pub(crate) problem: Option<String>,
     pub(crate) handler: MethodRouter,
+    pub(crate) extractors: Arc<[TypeId]>,
     pub(crate) location: &'static Location<'static>,
 }
 
 /// A channel that [`Channels`](crate::broadcast::Channels) authorizes, for `wayfinder:generate`.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "wayfinder"), allow(dead_code))]
+#[cfg(feature = "wayfinder")]
 pub(crate) struct ChannelInfo {
     pub(crate) presence: bool,
     pub(crate) pattern: String,
     /// The path of the handler, such as `app::routes::channels::order`.
     pub(crate) handler: &'static str,
     /// The types of the handler's arguments, which type the channel's parameters.
-    pub(crate) arguments: Vec<std::any::TypeId>,
+    pub(crate) extractors: Arc<[TypeId]>,
 }
 
 /// What a route runs, which decides whether [`url::route`](crate::url::route) can link to the

@@ -5,7 +5,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
 use crate::context::Internals;
 use crate::error::Error;
@@ -14,7 +14,7 @@ use crate::http::input::{InputObject, InputValue};
 use crate::http::{Redirect, Request};
 
 // Validation and typed decoding stop at this many failed fields or bytes of keys and messages...
-// Otherwise a huge list of bad items, or a long key over many bad items, makes the errors and
+// Otherwise a huge list of bad items, or a long key over many bad items, makes the errors and...
 // response many times larger than the input...
 pub(crate) const MAX_FAILED_FIELDS: usize = 1_000;
 pub(crate) const MAX_ERROR_BYTES: usize = 256 * 1024;
@@ -157,12 +157,10 @@ impl InvalidInput {
             return form.clone();
         }
 
-        let input = crate::context::Context::current().and_then(|context| context.request()?.form_input());
-        input
-            .as_deref()
-            .and_then(submitted_form_json)
-            .unwrap_or_else(|| validated_form().unwrap_or("default"))
-            .to_owned()
+        crate::context::Context::current()
+            .and_then(|context| context.request()?.submitted_form())
+            .filter(|form| !form.is_empty())
+            .unwrap_or_else(|| validated_form().unwrap_or("default").to_owned())
     }
 }
 
@@ -196,7 +194,7 @@ pub(crate) fn render(error: &Error, request: &Request, status: StatusCode) -> Op
     }
 
     if request.expects_json() {
-        let body = json!({ "message": error.to_string(), "errors": invalid });
+        let body = json!({ "message": invalid.to_string(), "errors": invalid });
         return Some((status, axum::Json(body)).into_response());
     }
     if status != StatusCode::UNPROCESSABLE_ENTITY || request.session().is_err() {
@@ -206,7 +204,7 @@ pub(crate) fn render(error: &Error, request: &Request, status: StatusCode) -> Op
     let input = crate::context::Context::current()
         .and_then(|context| context.request()?.form_input())
         .unwrap_or_else(|| request.form_input());
-    let redirect = Redirect::back().with_errors(invalid).with_input_map(&input);
+    let redirect = Redirect::back().with_errors(invalid).with_input_map(input);
     Some(crate::http::IntoResponse::into_response(redirect).into_http())
 }
 
@@ -214,13 +212,6 @@ pub(super) fn submitted_form(input: &InputObject) -> Option<&str> {
     input
         .get("_form")
         .and_then(InputValue::as_str)
-        .filter(|form| !form.is_empty())
-}
-
-fn submitted_form_json(input: &Map<String, Value>) -> Option<&str> {
-    input
-        .get("_form")
-        .and_then(Value::as_str)
         .filter(|form| !form.is_empty())
 }
 
