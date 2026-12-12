@@ -10,11 +10,16 @@ use http::request::Parts;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use super::events::{
+    AttemptingLogin, CredentialsValidated, CurrentDeviceLoggedOut, LoggedIn, LoggedOut, LoginFailed, LoginThrottled,
+    OtherDevicesLoggedOut, UserAuthenticated,
+};
 use super::{Ability, Authenticatable, ErasedGuard, Provider, Registry, ResolveProvider, SESSION_KEY};
 use crate::context::Internals;
 use crate::cookie::{Cookie, EncryptCookies, QueuedCookies, Removal};
 use crate::crypt::{Encrypter, hmac};
 use crate::error::{Error, Result};
+use crate::event::emit;
 use crate::hash::{self, MAX_PASSWORD_BYTES, Password, PasswordHash};
 use crate::http::Request;
 use crate::http::request::client_ip;
@@ -288,10 +293,11 @@ enum Loaded<U> {
     User(Arc<U>),
 }
 
-impl<U> Loaded<U> {
-    fn of(user: Option<U>) -> Self {
-        user.map_or(Self::Guest, |user| Self::User(Arc::new(user)))
-    }
+/// Whether a login and password are valid. An invalid check holds the user that the login belongs
+/// to, if any.
+enum Checked<U> {
+    Valid(U),
+    Invalid(Option<U>),
 }
 
 /// The session's record of a logged-in user.
@@ -479,7 +485,9 @@ impl<U: Authenticatable> Auth<U> {
         }
 
         let user = self.load().await?;
-        self.set_user(Loaded::of(user.clone()));
+        if user.is_none() {
+            self.set_user(Loaded::Guest);
+        }
 
         Ok(user)
     }
@@ -559,21 +567,12 @@ impl<U: Authenticatable> Auth<U> {
     /// a `500` when the request has no session guard for `U`, such as on a route without a session
     /// or a route whose user came from a [`RequestGuard`](super::RequestGuard).
     pub async fn validate(&self, login: &str, password: &Password) -> Result<Option<U>> {
-        let provider = &self.stateful("validate")?.provider;
-        let user = provider.find_for_login(login).await?;
-        let matches = hash::check_login(password.as_str(), user.as_ref().and_then(U::auth_password)).await;
-        let Some(user) = user.filter(|_| matches) else {
-            return Ok(None);
-        };
+        let state = self.stateful("validate")?;
 
-        if user.auth_password().is_some_and(hash::needs_rehash) && password.as_str().len() <= MAX_PASSWORD_BYTES {
-            let rehashed = hash::make(password).await?;
-            provider.update_password(&user, &rehashed).await?;
-
-            return provider.find(&user.auth_id()).await;
-        }
-
-        Ok(Some(user))
+        Ok(match Self::check_credentials(state, login, password).await? {
+            Checked::Valid(user) => Some(user),
+            Checked::Invalid(_) => None,
+        })
     }
 
     /// Logs a user in. The session gets a new ID, which prevents session fixation, and stores the
@@ -643,15 +642,21 @@ impl<U: Authenticatable> Auth<U> {
     /// [`validate`](Self::validate) does.
     pub async fn logout(&self) -> Result<()> {
         let state = self.stateful("logout")?;
+        let user = self.user().await?;
 
-        if let Some(user) = self.user().await? {
+        if let Some(user) = &user {
             state
                 .provider
-                .update_remember_token(&user, &try_random(TOKEN_LENGTH)?)
+                .update_remember_token(user, &try_random(TOKEN_LENGTH)?)
                 .await?;
         }
 
-        self.log_out(state)
+        self.log_out(state)?;
+        if let Some(user) = user {
+            emit(LoggedOut { user }).await;
+        }
+
+        Ok(())
     }
 
     /// Logs the user out of the current device only. Like [`logout`](Self::logout), it removes the
@@ -660,13 +665,18 @@ impl<U: Authenticatable> Auth<U> {
     ///
     /// # Errors
     ///
-    /// Fails when the session can't be invalidated. Fails with a `500` when the request has no
-    /// session guard for `U`, as [`validate`](Self::validate) does.
-    #[expect(clippy::unused_async, reason = "the same signature as `logout`")]
+    /// Fails when [`user`](Self::user) fails or the session can't be invalidated. Fails with a
+    /// `500` when the request has no session guard for `U`, as [`validate`](Self::validate) does.
     pub async fn logout_current_device(&self) -> Result<()> {
         let state = self.stateful("logout_current_device")?;
+        let user = self.user().await?;
 
-        self.log_out(state)
+        self.log_out(state)?;
+        if let Some(user) = user {
+            emit(CurrentDeviceLoggedOut { user }).await;
+        }
+
+        Ok(())
     }
 
     /// Whether the password matches the logged-in user's password, such as the value of a
@@ -725,7 +735,8 @@ impl<U: Authenticatable> Auth<U> {
         if let Some(token) = self.remember_token(state, &user) {
             self.queue_remember_cookie(state, &user, token)?;
         }
-        self.set_user(Loaded::User(Arc::new(user)));
+        self.set_user(Loaded::User(Arc::new(user.clone())));
+        emit(OtherDevicesLoggedOut { user }).await;
 
         Ok(())
     }
@@ -749,8 +760,40 @@ impl<U: Authenticatable> Auth<U> {
 
         self.set_user(Loaded::User(Arc::new(user.clone())));
         self.current().via_remember = false;
+        emit(LoggedIn {
+            user: user.clone(),
+            remember,
+        })
+        .await;
+        emit(UserAuthenticated { user: user.clone() }).await;
 
         Ok(())
+    }
+
+    /// Checks a login and password for [`validate`](Self::validate) and [`attempt`](Self::attempt),
+    /// rehashing the password of a valid user when it needs it.
+    async fn check_credentials(state: &Stateful<U>, login: &str, password: &Password) -> Result<Checked<U>> {
+        let provider = &state.provider;
+        let user = provider.find_for_login(login).await?;
+        let matches = hash::check_login(password.as_str(), user.as_ref().and_then(U::auth_password)).await;
+        let mut user = match user {
+            Some(user) if matches => user,
+            user => return Ok(Checked::Invalid(user)),
+        };
+
+        if user.auth_password().is_some_and(hash::needs_rehash) && password.as_str().len() <= MAX_PASSWORD_BYTES {
+            let rehashed = hash::make(password).await?;
+            provider.update_password(&user, &rehashed).await?;
+
+            let Some(rehashed) = provider.find(&user.auth_id()).await? else {
+                return Ok(Checked::Invalid(None));
+            };
+            user = rehashed;
+        }
+
+        emit(CredentialsValidated { user: user.clone() }).await;
+
+        Ok(Checked::Valid(user))
     }
 
     fn log_out(&self, state: &Stateful<U>) -> Result<()> {
@@ -770,23 +813,32 @@ impl<U: Authenticatable> Auth<U> {
         Ok(())
     }
 
-    /// Loads the user from the session or, failing that, from the remember cookie. A session or
-    /// cookie with a stale password fingerprint logs nobody in, and `load` removes it.
+    /// Loads the user from the session or, failing that, from the remember cookie, and keeps a
+    /// user it finds. A session or cookie with a stale password fingerprint logs nobody in, and
+    /// `load` removes it.
     async fn load(&self) -> Result<Option<U>> {
         let Some(state) = &self.0.session else {
             return Ok(None);
         };
 
         if let Some(stored) = state.session.get::<Stored<U::Id>>(SESSION_KEY) {
-            let user = state.provider.find(&stored.id).await?;
+            let user = match state.provider.find(&stored.id).await? {
+                Some(user) if fingerprint_matches(state, &user, &stored.fingerprint) => user,
+                stale => {
+                    state.session.invalidate()?;
+                    self.forget_remember_cookie(state);
+                    if let Some(user) = stale {
+                        emit(CurrentDeviceLoggedOut { user }).await;
+                    }
 
-            if let Some(user) = user.filter(|user| fingerprint_matches(state, user, &stored.fingerprint)) {
-                return Ok(Some(user));
-            }
+                    return Ok(None);
+                }
+            };
 
-            state.session.invalidate()?;
-            self.forget_remember_cookie(state);
-            return Ok(None);
+            self.set_user(Loaded::User(Arc::new(user.clone())));
+            emit(UserAuthenticated { user: user.clone() }).await;
+
+            return Ok(Some(user));
         }
 
         let Some(remembered) = &state.remembered else {
@@ -807,9 +859,18 @@ impl<U: Authenticatable> Auth<U> {
         match user {
             Some(user) => {
                 self.start_session(state, &user)?;
-                let mut current = self.current();
-                current.remember_token = Some(remembered.token.clone());
-                current.via_remember = true;
+                {
+                    let mut current = self.current();
+                    current.remember_token = Some(remembered.token.clone());
+                    current.via_remember = true;
+                }
+                self.set_user(Loaded::User(Arc::new(user.clone())));
+                emit(LoggedIn {
+                    user: user.clone(),
+                    remember: true,
+                })
+                .await;
+
                 Ok(Some(user))
             }
             None => {
@@ -1009,11 +1070,19 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
     }
 
     async fn run(self) -> Result<U> {
+        let state = self.auth.stateful("attempt")?;
         let key = if let Some(limit) = self.limit {
-            let ip = self.auth.stateful("attempt")?.ip;
+            let ip = state.ip;
             let key = format!("login:{}|{ip}", self.login.trim().to_lowercase());
 
             if let Err(error) = rate_limit::attempt(&key, limit).await? {
+                emit(LoginThrottled {
+                    login: self.login.to_owned(),
+                    ip,
+                    retry_after: error.retry_after(),
+                })
+                .await;
+
                 let seconds = error.retry_after_seconds();
                 let unit = if seconds == 1 { "second" } else { "seconds" };
                 let message = format!("Too many login attempts. Please try again in {seconds} {unit}.");
@@ -1026,8 +1095,23 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
             None
         };
 
-        let Some(user) = self.auth.validate(self.login, self.password).await? else {
-            return Err(InvalidInput::new().with(U::LOGIN_FIELD, FAILED).into());
+        emit(AttemptingLogin {
+            login: self.login.to_owned(),
+            remember: self.remember,
+        })
+        .await;
+
+        let user = match Auth::check_credentials(state, self.login, self.password).await? {
+            Checked::Valid(user) => user,
+            Checked::Invalid(user) => {
+                emit(LoginFailed {
+                    user,
+                    login: self.login.to_owned(),
+                })
+                .await;
+
+                return Err(InvalidInput::new().with(U::LOGIN_FIELD, FAILED).into());
+            }
         };
 
         self.auth.log_in(&user, self.remember).await?;

@@ -23,6 +23,7 @@ use super::store::{Claim, Lease, Outcome, RunRecord};
 use super::{Manager, RunId, Status};
 use crate::context::{Context, Internals};
 use crate::errors::panic;
+use crate::event::emit;
 use crate::queue::{Attempt, Job, JobOptions, QueueManager, QueueManagerInternals as _};
 use crate::{Error, Result};
 
@@ -281,12 +282,6 @@ pub(super) async fn cancel(context: &Context, id: RunId, reason: Option<String>)
     .await;
 
     Ok(true)
-}
-
-async fn emit<E: Send + Sync + 'static>(event: E) {
-    if let Err(error) = panic::catch(crate::event::dispatch(event)).await {
-        Context::expect("a workflow event").report(error);
-    }
 }
 
 /// Run `future`, renewing the run's lease until it finishes or the lease is lost.
