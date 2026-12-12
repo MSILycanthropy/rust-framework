@@ -9,7 +9,7 @@ use syn::{
     parse_quote,
 };
 
-use crate::{option_inner, sometimes_inner};
+use crate::{lower_first, option_inner, rename_field, serde_name, sometimes_inner};
 
 /// How the framework uses a type in addition to its Serde attributes.
 #[derive(Default)]
@@ -176,11 +176,10 @@ pub fn expand(input: &DeriveInput, options: &Options) -> syn::Result<TokenStream
         ));
     }
     let name_text = wayfinder.rename.unwrap_or_else(|| name.unraw().to_string());
-    // An ignored type isn't declared, so the types that refer to it have `unknown` in its place...
     let describe = if wayfinder.ignore {
         quote!(::laravel::wayfinder::Type::Unknown)
     } else if generic {
-        quote!(#body)
+        body
     } else {
         quote! {
             __types.declare::<Self>(::core::concat!(::core::module_path!(), "::", #name_text), #docs, |__types| #body)
@@ -298,8 +297,13 @@ fn shape<'a>(
 
         let name = serde
             .rename
-            .clone()
-            .unwrap_or_else(|| rename(&rust, container.rename_all.as_deref(), Case::Field));
+            .or_else(|| {
+                container
+                    .rename_all
+                    .as_deref()
+                    .and_then(|rule| rename_field(&rust, rule))
+            })
+            .unwrap_or_else(|| rust.clone());
         let required = options.required.contains(ident);
         let sometimes = sometimes_inner(ty);
         let optional = sometimes.is_some()
@@ -366,19 +370,6 @@ fn unit_enum(data: &DataEnum, container: &Serde) -> bool {
             .all(|variant| matches!(variant.fields, Fields::Unit))
 }
 
-fn variant_name(variant: &syn::Variant, container: &Serde, input: bool) -> String {
-    Serde::of(&variant.attrs, input)
-        .ok()
-        .and_then(|serde| serde.rename)
-        .unwrap_or_else(|| {
-            rename(
-                &variant.ident.unraw().to_string(),
-                container.rename_all.as_deref(),
-                Case::Variant,
-            )
-        })
-}
-
 /// The union of an enum's variants, in the representation its Serde attributes choose.
 fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Result<TokenStream> {
     let mut variants = Vec::new();
@@ -388,15 +379,17 @@ fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Re
         if serde.skip || Wayfinder::of(&variant.attrs, false)?.ignore {
             continue;
         }
-        let name = variant_name(variant, container, options.input);
+        let ident = variant.ident.unraw().to_string();
+        let name = serde
+            .rename
+            .unwrap_or_else(|| rename_variant(&ident, container.rename_all.as_deref()));
         if unit {
-            let ident = variant.ident.unraw().to_string();
             variants.push(quote!((#ident, #name)));
             continue;
         }
         let literal = quote!(::laravel::wayfinder::Type::Literal(#name));
         let inner_container = Serde {
-            rename_all: serde.rename_all.clone(),
+            rename_all: serde.rename_all,
             ..Serde::default()
         };
         // An internally tagged struct variant has its tag as its first field...
@@ -446,7 +439,7 @@ fn enumeration(data: &DataEnum, container: &Serde, options: &Options) -> syn::Re
 }
 
 /// The Serde attributes that change a type's JSON.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Serde {
     rename: Option<String>,
     rename_all: Option<String>,
@@ -471,8 +464,8 @@ impl Serde {
             attr.parse_nested_meta(|meta| {
                 let key = meta.path.get_ident().map(ToString::to_string).unwrap_or_default();
                 match key.as_str() {
-                    "rename" => serde.rename = directional(&meta, input)?,
-                    "rename_all" => serde.rename_all = directional(&meta, input)?,
+                    "rename" => serde.rename = serde_name(&meta, input)?.map(|name| name.value()),
+                    "rename_all" => serde.rename_all = serde_name(&meta, input)?.map(|name| name.value()),
                     "tag" => serde.tag = Some(meta.value()?.parse::<LitStr>()?.value()),
                     "content" => serde.content = Some(meta.value()?.parse::<LitStr>()?.value()),
                     "untagged" => serde.untagged = true,
@@ -509,24 +502,6 @@ impl Serde {
     }
 }
 
-/// The value of an option that may name both directions, as `rename = ".."` and
-/// `rename(serialize = "..", deserialize = "..")` do.
-fn directional(meta: &syn::meta::ParseNestedMeta<'_>, input: bool) -> syn::Result<Option<String>> {
-    if meta.input.peek(syn::Token![=]) {
-        return Ok(Some(meta.value()?.parse::<LitStr>()?.value()));
-    }
-    let mut value = None;
-    let wanted = if input { "deserialize" } else { "serialize" };
-    meta.parse_nested_meta(|inner| {
-        let text = inner.value()?.parse::<LitStr>()?.value();
-        if inner.path.is_ident(wanted) {
-            value = Some(text);
-        }
-        Ok(())
-    })?;
-    Ok(value)
-}
-
 /// Skip an option that doesn't change the JSON's shape, such as `alias = ".."` or `bound(..)`.
 fn skip(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
     if meta.input.peek(syn::Token![=]) {
@@ -555,94 +530,26 @@ pub fn docs(attrs: &[Attribute]) -> String {
         .join("\n")
 }
 
-/// Whether a name is a field's, written in `snake_case`, or a variant's, written in `PascalCase`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Case {
-    Field,
-    Variant,
-}
-
-/// Rename a field or variant as Serde's `rename_all` does.
-fn rename(name: &str, rule: Option<&str>, case: Case) -> String {
-    let Some(rule) = rule else {
-        return name.to_owned();
-    };
-    let snake = match case {
-        Case::Field => name.to_owned(),
-        Case::Variant => {
-            let mut snake = String::new();
-            for (index, ch) in name.char_indices() {
-                if index > 0 && ch.is_uppercase() {
-                    snake.push('_');
-                }
-                snake.push(ch.to_ascii_lowercase());
+fn rename_variant(name: &str, rule: Option<&str>) -> String {
+    let snake = || {
+        let mut value = String::new();
+        for (index, ch) in name.char_indices() {
+            if index > 0 && ch.is_uppercase() {
+                value.push('_');
             }
-            snake
+            value.push(ch.to_ascii_lowercase());
         }
-    };
-    let pascal = || -> String {
-        if case == Case::Variant {
-            return name.to_owned();
-        }
-        let mut pascal = String::new();
-        let mut capitalize = true;
-        for ch in name.chars() {
-            if ch == '_' {
-                capitalize = true;
-            } else if capitalize {
-                pascal.push(ch.to_ascii_uppercase());
-                capitalize = false;
-            } else {
-                pascal.push(ch);
-            }
-        }
-        pascal
+        value
     };
 
     match rule {
-        "lowercase" => match case {
-            Case::Field => name.to_owned(),
-            Case::Variant => name.to_ascii_lowercase(),
-        },
-        "UPPERCASE" => match case {
-            Case::Field => name.to_ascii_uppercase(),
-            Case::Variant => name.to_ascii_uppercase(),
-        },
-        "PascalCase" => pascal(),
-        "camelCase" => {
-            let pascal = pascal();
-            let mut chars = pascal.chars();
-            chars
-                .next()
-                .map(|first| first.to_ascii_lowercase().to_string() + chars.as_str())
-                .unwrap_or_default()
-        }
-        "snake_case" => snake,
-        "SCREAMING_SNAKE_CASE" => snake.to_ascii_uppercase(),
-        "kebab-case" => snake.replace('_', "-"),
-        "SCREAMING-KEBAB-CASE" => snake.replace('_', "-").to_ascii_uppercase(),
+        Some("lowercase") => name.to_ascii_lowercase(),
+        Some("UPPERCASE") => name.to_ascii_uppercase(),
+        Some("camelCase") => lower_first(name),
+        Some("snake_case") => snake(),
+        Some("SCREAMING_SNAKE_CASE") => snake().to_ascii_uppercase(),
+        Some("kebab-case") => snake().replace('_', "-"),
+        Some("SCREAMING-KEBAB-CASE") => snake().replace('_', "-").to_ascii_uppercase(),
         _ => name.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renames_follow_serde() {
-        for (name, rule, case, expected) in [
-            ("created_at", "camelCase", Case::Field, "createdAt"),
-            ("created_at", "PascalCase", Case::Field, "CreatedAt"),
-            ("created_at", "SCREAMING-KEBAB-CASE", Case::Field, "CREATED-AT"),
-            ("created_at", "lowercase", Case::Field, "created_at"),
-            ("InReview", "snake_case", Case::Variant, "in_review"),
-            ("InReview", "camelCase", Case::Variant, "inReview"),
-            ("InReview", "lowercase", Case::Variant, "inreview"),
-            ("InReview", "kebab-case", Case::Variant, "in-review"),
-            ("InReview", "SCREAMING_SNAKE_CASE", Case::Variant, "IN_REVIEW"),
-        ] {
-            assert_eq!(rename(name, Some(rule), case), expected, "{name} {rule}");
-        }
     }
 }

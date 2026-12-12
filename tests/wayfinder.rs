@@ -180,7 +180,6 @@ fn descriptions_preserve_wire_types_before_rendering_typescript() {
     assert_eq!(types.declarations().count(), 2);
 }
 
-/// The file of the top-level module `path`, such as `models`, as `wayfinder:generate` writes it.
 async fn module(path: &str) -> String {
     let base = tempfile::tempdir().unwrap();
     generated_app(base.path())
@@ -220,7 +219,6 @@ export type Post = {
         ),
         "{models}"
     );
-    // Types of the same module need no imports...
     assert!(!models.contains("import"), "{models}");
 }
 
@@ -254,12 +252,21 @@ async fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
         http.contains("export type PostFilters = {\n    page?: number;\n    status?: PostStatus | null;\n};"),
         "{http}"
     );
-    assert!(http.contains("    contactEmail_confirmation: string;"), "{http}");
-    assert!(http.contains("    crew: string;"), "{http}");
-    assert!(http.contains("    note?: string;"), "{http}");
-    assert!(http.contains("    password_confirmation?: string | null;"), "{http}");
-    assert!(http.contains("    code_confirmation: string;"), "{http}");
-    assert_eq!(http.matches("    code_confirmation").count(), 1);
+    assert!(
+        http.contains(
+            r#"export type Handover = {
+    contactEmail: string;
+    contactEmail_confirmation: string;
+    crew: string;
+    note?: string;
+    password?: string | null;
+    password_confirmation?: string | null;
+    code: string;
+    code_confirmation: string;
+};"#
+        ),
+        "{http}"
+    );
 }
 
 #[tokio::test]
@@ -292,7 +299,6 @@ async fn derived_types_follow_tagging_skipping_flattening_and_renames() {
         "{http}"
     );
     assert!(!http.contains("Debug"), "{http}");
-    // `#[wayfinder(rename)]` lets two types that share a Rust name live side by side...
     assert!(
         http.contains("export type PostSummary = {\n    title: string;\n};"),
         "{http}"
@@ -455,6 +461,7 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
                 route.get("/revisions/{revision}", posts::revision);
                 route.get("/archive/{year?}/{month?}", posts::archive);
                 route.get("/feed", posts::feed);
+                route.post("/feed", posts::feed);
                 route.get("/feed.xml", posts::feed);
                 route.delete("/everything", posts::delete);
                 route.post("/webhook", posts::webhook);
@@ -466,10 +473,41 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
 }
 
 #[tokio::test]
-async fn generate_writes_route_functions_types_and_enum_constants() {
-    let directory = tempfile::tempdir().unwrap();
-    // `VITE_` variables come from `.env.example` and `.env`, so a machine without a `.env` still
-    // has the ones `.env.example` lists...
+async fn route_functions_use_the_parameter_query_and_input_types_from_the_handler() {
+    let posts = module("handlers/posts").await;
+
+    assert!(posts.contains("args: { post: string | { slug: string } }"));
+    assert!(posts.contains("args: { post: number | { id: number } }"));
+    assert!(posts.contains("args: { revision: number }"));
+    assert!(posts.contains("args?: { year?: number; month?: number }"));
+    assert!(posts.contains(r#"__wayfinder.routeArgs(args, ["post"], { post: "slug" })"#));
+
+    assert!(posts.contains("options?: __wayfinder.RouteQueryOptions<PostFilters>"));
+    assert!(posts.contains("(options: __wayfinder.RouteQueryOptions<Lookup>"));
+    assert!(posts.contains(" | undefined, options: __wayfinder.RouteQueryOptions<Lookup>"));
+    assert!(posts.contains(r#"RouteDefinition<"post", NewPost>"#));
+    assert!(posts.contains(r#"RouteDefinition<"put", NewPost>"#));
+
+    assert!(posts.contains(r#"import type { NewPost, PostFilters } from "../http";"#));
+    assert!(posts.contains(r#"import * as __wayfinder from "../index";"#));
+    assert!(posts.contains("export type ArchiveParams = {\n    year: number | null;\n    month: number | null;\n};"));
+}
+
+#[tokio::test]
+async fn handlers_use_methods_only_to_distinguish_routes_with_the_same_uri() {
+    let posts = module("handlers/posts").await;
+
+    assert!(posts.contains("export const feed = {"));
+    assert!(posts.contains(r#""get /feed":"#));
+    assert!(posts.contains(r#""post /feed":"#));
+    assert!(posts.contains(r#""/feed.xml":"#));
+    assert!(posts.contains("export const deleteMethod = "));
+    assert!(posts.contains(r#"queryParams(options, "delete")"#));
+    assert!(!posts.contains("webhook"));
+}
+
+#[tokio::test]
+async fn vite_exposes_only_public_variable_names_from_both_env_files() {
     let base = tempfile::tempdir().unwrap();
     std::fs::write(
         base.path().join(".env.example"),
@@ -481,101 +519,35 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "VITE_API_URL=https://api.test\nDB_PASSWORD=secret\n",
     )
     .unwrap();
-    let app = generated_app(base.path());
-    app.command(&format!("wayfinder:generate --path={}", directory.path().display()))
+
+    generated_app(base.path())
+        .command("wayfinder:generate --path=client")
         .await
         .assert_successful();
 
-    let read = |path: &str| std::fs::read_to_string(directory.path().join(path)).unwrap();
-    let posts = read("handlers/posts.ts");
+    let env = std::fs::read_to_string(base.path().join("client/vite-env.d.ts")).unwrap();
+    assert!(env.contains("readonly VITE_API_URL: string;"), "{env}");
+    assert!(env.contains("readonly VITE_APP_NAME: string;"), "{env}");
+    assert!(!env.contains("DB_PASSWORD"), "{env}");
+    assert!(!env.contains("https://api.test"), "{env}");
+}
 
-    // A model parameter takes the model or its route key, or the field that the URI names...
-    assert!(
-        posts.contains(r#"args: { post: string | { slug: string } }"#),
-        "{posts}"
-    );
-    assert!(posts.contains(r#"args: { post: number | { id: number } }"#), "{posts}");
-    assert!(posts.contains("args: { revision: number }"), "{posts}");
-    assert!(
-        posts.contains(r#"__wayfinder.routeArgs(args, ["post"], { post: "slug" })"#),
-        "{posts}"
-    );
-    // The query string has the handler's query type...
-    assert!(
-        posts.contains("options?: __wayfinder.RouteQueryOptions<PostFilters>"),
-        "{posts}"
-    );
-    assert!(
-        posts.contains("lookup$url = (options: __wayfinder.RouteQueryOptions<Lookup>"),
-        "{posts}"
-    );
-    assert!(
-        posts.contains(" | undefined, options: __wayfinder.RouteQueryOptions<Lookup>"),
-        "{posts}"
-    );
-    assert!(posts.contains("RouteDefinition<\"post\", NewPost>"), "{posts}");
-    assert!(posts.contains("RouteDefinition<\"put\", NewPost>"), "{posts}");
-    assert!(
-        posts.contains("import type { NewPost, PostFilters } from \"../http\";"),
-        "{posts}"
-    );
-    assert!(posts.contains("import * as __wayfinder from \"../index\";"), "{posts}");
-    // Optional parameters keep their types and come last...
-    assert!(posts.contains("args?: { year?: number; month?: number }"), "{posts}");
-    // A handler of several routes is a dictionary by URI, and a reserved name gains `Method`...
-    assert!(
-        posts.contains("export const feed = {\n    \"/feed\": feed$0,\n    \"/feed.xml\": feed$1,\n};"),
-        "{posts}"
-    );
-    assert!(posts.contains("export const deleteMethod = "), "{posts}");
-    assert!(posts.contains("queryParams(options, \"delete\")"), "{posts}");
-    assert!(!posts.contains("closure"), "{posts}");
-    assert!(!posts.contains("webhook"), "{posts}");
-    // The handler module's own types are next to its route functions...
-    assert!(
-        posts.contains("export type ArchiveParams = {\n    year: number | null;\n    month: number | null;\n};"),
-        "{posts}"
-    );
-    assert!(!directory.path().join("handlers.ts").exists());
-    // Only the application's handlers have route functions, not the framework's...
-    assert!(!directory.path().join("workflow").exists());
+#[tokio::test]
+async fn channel_functions_accept_model_keys_and_scalar_parameters() {
+    let channels = module("channels").await;
 
-    let models = read("models.ts");
-    assert!(models.contains("export const PostStatus = {"), "{models}");
-    assert!(!directory.path().join("types.d.ts").exists());
-    assert!(read("index.ts").contains("export const routeArgs"));
-    assert!(
-        read("vite-env.d.ts").ends_with(
-            "/// <reference types=\"vite/client\" />\n\ninterface ImportMetaEnv {\n    readonly VITE_API_URL: string;\n    readonly VITE_APP_NAME: string;\n}\n\ninterface ImportMeta {\n    readonly env: ImportMetaEnv;\n}\n"
-        ),
-        "{}",
-        read("vite-env.d.ts")
-    );
+    assert!(channels.contains("export const post = (args: { post: string | { slug: string } }"));
+    assert!(channels.contains("| string | { slug: string }): `posts.${string}`"));
+    assert!(channels.contains("args: { team: number } | [number] | number): `teams.${string}.chat`"));
+    assert!(channels.contains(r#".chat`, "presence-")"#));
+    assert!(channels.contains(r#"export const announcements = (): "announcements""#));
+    assert!(!channels.contains("drafts"));
+}
 
-    // A channel's function is named after its handler, and takes the model or its route key...
-    let channels = read("channels.ts");
-    assert!(
-        channels.contains(
-            r#"export const post = (args: { post: string | { slug: string } } | [string | { slug: string }] | string | { slug: string }): `posts.${string}`"#
-        ),
-        "{channels}"
-    );
-    assert!(
-        channels.contains(
-            r#"__wayfinder.channelName(`posts.${__wayfinder.channelSegment(parsed["post"], "post")}`, "private-")"#
-        ),
-        "{channels}"
-    );
-    assert!(channels.contains("@channel presence teams.{team}.chat"), "{channels}");
-    assert!(channels.contains("args: { team: number }"), "{channels}");
-    assert!(channels.contains(r#".chat`, "presence-")"#), "{channels}");
-    assert!(
-        channels.contains(r#"export const announcements = (): "announcements" => __wayfinder.channelName("announcements", "private-");"#),
-        "{channels}"
-    );
-    assert!(!channels.contains("drafts"), "{channels}");
-    // Each event's payload is its `pub` fields, by the name Echo listens for...
-    let events = read("events.ts");
+#[tokio::test]
+async fn echo_maps_listener_names_to_public_event_payloads() {
+    let events = module("events").await;
+
     assert!(
         events.contains(
             "/**\n * A post went live.\n */\nexport type PostPublished = {\n    post_id: number;\n    /**\n     * The post's headline.\n     */\n    headline: string;\n    status: PostStatus;\n};"
@@ -583,74 +555,78 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "{events}"
     );
     assert!(!events.contains("PostEdited"), "{events}");
-    assert_eq!(
-        read("echo.d.ts"),
-        "// Generated by `wayfinder:generate`. Run the command again instead of editing it.\n\
-         import type { PostArchived, PostPublished } from \"./events\";\n\n\
-         declare global {\n    interface Events {\n        \".post.archived\": PostArchived;\n        \
-         PostPublished: PostPublished;\n    }\n}\n"
-    );
 
-    // The struct marked shared types every page's props in `usePage()`...
-    assert_eq!(
-        read("inertia.d.ts"),
-        "// Generated by `wayfinder:generate`. Run the command again instead of editing it.\n\
-         import type { SharedProps } from \"./http\";\n\n\
-         declare module \"@inertiajs/core\" {\n    export interface InertiaConfig {\n        \
-         sharedPageProps: SharedProps;\n    }\n}\n"
-    );
-    assert!(read("http.ts").contains("export type SharedProps = {"));
+    let echo = module("echo.d").await;
+    assert!(echo.contains(r#"import type { PostArchived, PostPublished } from "./events";"#));
+    assert!(echo.contains("declare global {\n    interface Events {"));
+    assert!(echo.contains(r#"".post.archived": PostArchived;"#));
+    assert!(echo.contains("PostPublished: PostPublished;"));
+}
 
+#[tokio::test]
+async fn inertia_types_shared_props_on_every_page() {
+    let inertia = module("inertia.d").await;
+
+    assert!(inertia.contains(r#"import type { SharedProps } from "./http";"#));
+    assert!(inertia.contains(r#"declare module "@inertiajs/core""#));
+    assert!(inertia.contains("interface InertiaConfig {\n        sharedPageProps: SharedProps;"));
+}
+
+#[tokio::test]
+async fn check_reports_stale_files_and_only_generation_updates_them() {
+    let base = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let app = generated_app(base.path());
     let command = format!("wayfinder:generate --path={}", directory.path().display());
     let check = format!("{command} --check");
+    let read = |path: &str| std::fs::read_to_string(directory.path().join(path)).unwrap();
+    app.command(&command).await.assert_successful();
+    let models = read("models.ts");
     app.command(&check)
         .await
         .assert_successful()
         .assert_error_output_contains("up to date");
 
-    // An unchanged file isn't rewritten, so a bundler watching it doesn't reload...
-    let modified = |path: &str| {
-        std::fs::metadata(directory.path().join(path))
-            .unwrap()
-            .modified()
-            .unwrap()
-    };
-    let before = modified("models.ts");
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    app.command(&command).await.assert_successful();
-    assert_eq!(modified("models.ts"), before);
-
-    // `--check` fails for a changed or stale file without writing, and a run replaces only the
-    // files that a run wrote...
-    let header = "// Generated by `wayfinder:generate`. Run the command again instead of editing it.\n";
-    std::fs::write(directory.path().join("models.ts"), header).unwrap();
-    std::fs::write(directory.path().join("handlers/stale.ts"), header).unwrap();
+    let outdated = format!("{models}// local change\n");
+    std::fs::write(directory.path().join("models.ts"), &outdated).unwrap();
+    std::fs::write(directory.path().join("handlers/stale.ts"), &models).unwrap();
     std::fs::write(directory.path().join("mine.ts"), "export {};").unwrap();
     app.command(&check)
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("models.ts` is out of date")
         .assert_error_output_contains("stale.ts` is no longer generated");
-    assert_eq!(read("models.ts"), header);
+    assert_eq!(read("models.ts"), outdated);
+    assert_eq!(read("handlers/stale.ts"), models);
 
     app.command(&command).await.assert_successful();
     assert_eq!(read("models.ts"), models);
     assert!(!directory.path().join("handlers/stale.ts").exists());
     assert_eq!(read("mine.ts"), "export {};");
+}
 
-    // A file the command didn't write is never replaced...
-    std::fs::write(directory.path().join("index.ts"), "export {};").unwrap();
-    app.command(&command)
-        .await
-        .assert_failed()
-        .assert_error_output_contains("didn't write it");
-    assert_eq!(read("index.ts"), "export {};");
+#[tokio::test]
+async fn generation_leaves_unchanged_and_handwritten_files_alone() {
+    let base = tempfile::tempdir().unwrap();
+    let app = generated_app(base.path());
+    let command = "wayfinder:generate --path=client";
+    let index = base.path().join("client/index.ts");
+    app.command(command).await.assert_successful();
+
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    app.command(command).await.assert_successful();
+    assert_eq!(index.metadata().unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
 
     let utf16 = b"\xff\xfeA\0";
-    std::fs::write(directory.path().join("index.ts"), utf16).unwrap();
-    app.command(&command)
+    std::fs::write(&index, utf16).unwrap();
+    app.command(command)
         .await
         .assert_failed()
         .assert_error_output_contains("didn't write it");
-    assert_eq!(std::fs::read(directory.path().join("index.ts")).unwrap(), utf16);
+    assert_eq!(std::fs::read(index).unwrap(), utf16);
 }

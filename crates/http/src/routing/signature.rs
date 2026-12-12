@@ -7,6 +7,7 @@ use super::pattern::Segment;
 use super::{ChannelInfo, Params, RouteInfo};
 use crate::wayfinder::{__Argument, __Role, Describe, Type, Types};
 
+#[derive(Default)]
 pub(super) struct Signature {
     pub parameters: Vec<Parameter>,
     pub query: Option<Type>,
@@ -34,11 +35,7 @@ impl Extractors {
     }
 
     pub fn route(&self, route: &RouteInfo, types: &mut Types) -> Signature {
-        let domain = route
-            .domain
-            .iter()
-            .flat_map(|host| host.split('.'))
-            .filter_map(|label| Some((label.strip_prefix('{')?.strip_suffix('}')?, None, false)));
+        let domain = route.domain.iter().flat_map(|host| labels(host));
         let path = route.uri.split('/').filter_map(|segment| {
             let param = Segment::parse(segment).placeholder?;
             Some((param.name, param.field, param.optional))
@@ -47,11 +44,8 @@ impl Extractors {
     }
 
     pub fn channel(&self, channel: &ChannelInfo, types: &mut Types) -> Vec<Parameter> {
-        let names = channel
-            .pattern
-            .split('.')
-            .filter_map(|part| Some((part.strip_prefix('{')?.strip_suffix('}')?, None, false)));
-        self.describe(&channel.extractors, names, types).parameters
+        self.describe(&channel.extractors, labels(&channel.pattern), types)
+            .parameters
     }
 
     fn describe<'a>(
@@ -60,11 +54,7 @@ impl Extractors {
         names: impl Iterator<Item = (&'a str, Option<&'a str>, bool)>,
         types: &mut Types,
     ) -> Signature {
-        let mut signature = Signature {
-            parameters: Vec::new(),
-            query: None,
-            input: None,
-        };
+        let mut signature = Signature::default();
         let mut bindings = Vec::new();
         let mut params = Vec::new();
         for argument in ids.iter().filter_map(|id| self.0.get(id)) {
@@ -77,36 +67,39 @@ impl Extractors {
         }
 
         for (name, field, optional) in names {
-            let mut model_key = None;
-            let ty = if let Some((_, key, model)) = bindings.iter().find(|(parameter, ..)| *parameter == name) {
-                let rust = field.unwrap_or(key);
-                types
-                    .fields(model)
-                    .and_then(|fields| fields.iter().find(|f| f.rust == rust))
-                    .map(|f| {
-                        model_key = Some(f.name);
-                        &f.ty
-                    })
-            } else {
-                params.iter().find_map(|ty| match types.fields(ty) {
-                    Some(fields) => fields.iter().find(|f| f.name == name).map(|f| &f.ty),
-                    None => Some(ty),
-                })
-            };
+            let (ty, model_key) =
+                if let Some((_, key, model)) = bindings.iter().find(|(parameter, ..)| *parameter == name) {
+                    let rust = field.unwrap_or(key);
+                    types
+                        .fields(model)
+                        .and_then(|fields| fields.iter().find(|f| f.rust == rust))
+                        .map_or((&Type::Unknown, None), |field| (&field.ty, Some(field.name)))
+                } else {
+                    let ty = params.iter().find_map(|ty| match types.fields(ty) {
+                        Some(fields) => fields.iter().find(|f| f.name == name).map(|f| &f.ty),
+                        None => Some(ty),
+                    });
+                    (ty.unwrap_or(&Type::Unknown), None)
+                };
             let ty = match ty {
-                Some(Type::Nullable(inner)) => inner.as_ref().clone(),
-                Some(ty) => ty.clone(),
-                None => Type::Unknown,
+                Type::Nullable(inner) => inner.as_ref(),
+                ty => ty,
             };
             signature.parameters.push(Parameter {
                 name: name.to_owned(),
                 optional,
-                ty,
+                ty: ty.clone(),
                 model_key,
             });
         }
         signature
     }
+}
+
+fn labels(pattern: &str) -> impl Iterator<Item = (&str, Option<&str>, bool)> {
+    pattern
+        .split('.')
+        .filter_map(|part| Some((part.strip_prefix('{')?.strip_suffix('}')?, None, false)))
 }
 
 macro_rules! scalar_params {

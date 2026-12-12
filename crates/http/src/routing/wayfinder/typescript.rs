@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use super::{File, HEADER};
 use crate::wayfinder::{Type, Types};
 
 #[derive(Default)]
@@ -8,6 +9,23 @@ pub(super) struct Module {
     pub imports: Imports,
     pub body: String,
     pub exports: Vec<String>,
+}
+
+impl Module {
+    pub fn into_file(mut self, path: &str) -> File {
+        let mut contents = HEADER.to_owned();
+        if !self.exports.is_empty() {
+            let _ = writeln!(contents, "import * as __wayfinder from \"{}index\";", relative(path));
+            let _ = writeln!(self.body, "export default {{ {} }};", self.exports.join(", "));
+        }
+        contents.push_str(&self.imports.render(path));
+        contents.push('\n');
+        contents.push_str(&self.body);
+        File {
+            path: format!("{path}.ts"),
+            contents,
+        }
+    }
 }
 
 pub(super) struct TypeScript<'a> {
@@ -59,6 +77,35 @@ impl TypeScript<'_> {
             }
         }
         Ok(modules)
+    }
+
+    pub fn echo(&self, events: &BTreeMap<String, Type>) -> File {
+        let mut imports = Imports::default();
+        let mut entries = String::new();
+        for (name, reference) in events {
+            let payload = self.render(reference, "echo", &mut imports);
+            let _ = writeln!(entries, "        {}: {payload};", key(name));
+        }
+        File {
+            path: "echo.d.ts".to_owned(),
+            contents: format!(
+                "{HEADER}{}\ndeclare global {{\n    interface Events {{\n{entries}    }}\n}}\n",
+                imports.render("echo"),
+            ),
+        }
+    }
+
+    pub fn inertia(&self, shared: &Type) -> File {
+        let mut imports = Imports::default();
+        let props = self.render(shared, "inertia", &mut imports);
+        File {
+            path: "inertia.d.ts".to_owned(),
+            contents: format!(
+                "{HEADER}{}\ndeclare module \"@inertiajs/core\" {{\n    export interface InertiaConfig {{\n        \
+                 sharedPageProps: {props};\n    }}\n}}\n",
+                imports.render("inertia"),
+            ),
+        }
     }
 
     pub fn render(&self, ty: &Type, from: &str, imports: &mut Imports) -> String {
@@ -123,34 +170,34 @@ impl TypeScript<'_> {
 }
 
 #[derive(Default)]
-pub struct Imports(BTreeMap<String, BTreeSet<String>>);
+pub(super) struct Imports(BTreeMap<String, BTreeSet<String>>);
 
 impl Imports {
     /// The `import type` lines of the file at `from`, such as `http/handlers/posts`.
-    #[must_use]
-    pub fn render(&self, from: &str) -> String {
+    fn render(&self, from: &str) -> String {
         let prefix = relative(from);
-        self.0.iter().fold(String::new(), |mut lines, (module, names)| {
+        let mut lines = String::new();
+        for (module, names) in &self.0 {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let _ = writeln!(
                 lines,
                 "import type {{ {} }} from \"{prefix}{module}\";",
                 names.join(", ")
             );
-            lines
-        })
+        }
+        lines
     }
 }
 
 /// The path from the file at `from` to the output directory, such as `../../` for
 /// `http/handlers/posts`.
-#[must_use]
-pub fn relative(from: &str) -> String {
+fn relative(from: &str) -> String {
     match from.matches('/').count() {
         0 => "./".to_owned(),
         depth => "../".repeat(depth),
     }
 }
+
 fn name_of(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
@@ -164,7 +211,6 @@ fn module_of(path: &str) -> String {
     }
 }
 
-/// Write a documentation comment, as `/** .. */`, when there is one.
 fn comment(output: &mut String, docs: &str, indent: &str) {
     if docs.trim().is_empty() {
         return;
@@ -176,6 +222,7 @@ fn comment(output: &mut String, docs: &str, indent: &str) {
     }
     let _ = writeln!(output, "{indent} */");
 }
+
 /// A TypeScript string literal.
 #[must_use]
 pub fn literal(text: &str) -> String {
