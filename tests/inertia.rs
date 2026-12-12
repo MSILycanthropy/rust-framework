@@ -19,7 +19,7 @@ impl inertia::Middleware for HandleInertiaRequests {
         Some("1".to_owned())
     }
 
-    async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
         let session = request.session()?;
 
         Ok(props! {
@@ -867,11 +867,15 @@ struct SharedProps {
 struct TypedSharing;
 
 impl inertia::Middleware for TypedSharing {
-    async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
-        Ok(SharedProps {
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
+        use laravel::inertia::IntoProps;
+
+        let props = SharedProps {
             app_name: laravel::config().app.name.clone(),
             status: request.session()?.get("status"),
-        })
+        };
+
+        Ok(props.into_props()?)
     }
 }
 
@@ -914,7 +918,7 @@ impl inertia::Middleware for FallibleSharing {
         Some("1".to_owned())
     }
 
-    async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
         tokio::task::yield_now().await;
         match request.path() {
             "/share/forbidden" => return Err(laravel::abort_with(403, "Banned.")),

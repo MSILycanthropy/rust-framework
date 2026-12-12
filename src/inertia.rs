@@ -10,12 +10,12 @@
 //!
 //! ```
 //! use laravel::http::{MiddlewareConfig, Request};
-//! use laravel::inertia::{self, props};
+//! use laravel::inertia::{self, Props, props};
 //!
 //! pub struct HandleInertiaRequests;
 //!
 //! impl inertia::Middleware for HandleInertiaRequests {
-//!     async fn share(&self, _request: &Request) -> laravel::Result<impl inertia::Shared> {
+//!     async fn share(&self, _request: &Request) -> laravel::Result<Props> {
 //!         Ok(props! { name => laravel::config().app.name.clone() })
 //!     }
 //! }
@@ -50,7 +50,7 @@
 #[doc(inline)]
 pub use laravel_http::inertia::{
     Adapter, AssertablePage, ChannelType, Config, HttpResponse, Inertia, IntoProp, IntoProps, LiveChannel,
-    LiveListener, Middleware, Page, PageObject, Prop, Props, ProvidesScrollMetadata, RootPage, ScrollMetadata, Shared,
+    LiveListener, Middleware, Page, PageObject, Prop, Props, ProvidesScrollMetadata, RootPage, ScrollMetadata,
     ValidationErrors, always, clear_history, deep_merge, defer, encrypt_history, flash, lazy, live, location, merge,
     middleware, null, on, on_channel, once, optional, preserve_fragment, props, render, scroll, scroll_with, share,
     try_lazy,

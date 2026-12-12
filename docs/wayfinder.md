@@ -25,9 +25,7 @@
 <a name="introduction"></a>
 ## Introduction
 
-Your frontend and your backend share a lot of knowledge. A page that links to a post needs to know the post's URL, and a component that shows a post needs to know which fields it has. Usually, that knowledge gets copied by hand into your TypeScript, and nothing tells you when a copy falls out of date. If you rename a route or remove a column, you find out when a user does.
-
-Wayfinder generates that TypeScript for you. Laravel reads your routes, models, enums, form input, and broadcast events, and writes a function for each of your handlers and a type for each piece of data your frontend sends or receives. Wayfinder is the Laravel Rust version of [Laravel Wayfinder](https://github.com/laravel/wayfinder).
+With [Laravel Wayfinder](https://github.com/laravel/wayfinder), you can link to a handler from TypeScript without copying its URL into your frontend. Laravel generates the link function from your route and reads the types of its parameters from the handler.
 
 For example, imagine a handler in `src/http/handlers/posts.rs` that shows a post:
 
@@ -53,7 +51,9 @@ export default function PostLink({ post }: { post: Post }) {
 }
 ```
 
-If you later change the route's URI, the link follows. If you change the post's route key or remove its `title` column, TypeScript shows you every component that needs updating.
+When you regenerate the files after changing the route's URI, the link follows. If you remove the post's `title` column, TypeScript points you to the line that still reads it.
+
+Wayfinder also generates types for your form input, enums, and broadcast events. You'll find the generated files in `resources/js/wayfinder`.
 
 > [!NOTE]
 > The examples in this guide import from `@/wayfinder`, which assumes your Vite configuration maps `@` to `resources/js`, as new Laravel applications do. Otherwise, import from a relative path, such as `../wayfinder/models`.
@@ -64,7 +64,7 @@ If you later change the route's URI, the link follows. If you change the post's 
 Wayfinder is built into Laravel via the `wayfinder` Cargo feature. Enable it in your `Cargo.toml`:
 
 ```toml
-laravel-rust = { version = "0.1", features = ["database-postgres", "wayfinder"] }
+laravel-rust = { version = "1", features = ["database-postgres", "wayfinder"] }
 ```
 
 <a name="generating-typescript"></a>
@@ -153,16 +153,21 @@ show("hello-world");
 
 Passing a post's `id` here is a type error, since the route expects a slug. A route that names another field, such as `/posts/{post:id}`, takes that field instead.
 
-When a handler reads its parameters with `Params`, each parameter has the type of its field. Optional parameters, such as `{year?}` in `/archive/{year?}`, are optional in TypeScript too.
+For a single parameter, `Params<u64>` takes a number and `Params<String>` takes a string. If you use `Params` with a struct, derive `Wayfinder` alongside `Deserialize` so Laravel can read the type of each field. For a tuple or another type Laravel can't describe, you may pass a string or number for each parameter. Optional parameters, such as `{year?}` in `/archive/{year?}`, are optional in TypeScript too.
 
 <a name="query-strings"></a>
 ### Query strings
 
-Every function accepts an options object as its last argument. Use `query` to set the URL's query string, or `mergeQuery` to merge values into the current page's query string:
+Every route function accepts an options object as its last argument. Use `query` to set the query string. To change pages and keep the current filters, pass `mergeQuery` and the URL to read them from. In an Inertia component, `usePage().url` gives you the same URL on the server and in the browser:
 
 ```ts
-index({ query: { page: 2 } }); // "/posts?page=2"
-index({ mergeQuery: { page: 3 } }); // Keeps the current page's other parameters...
+import { usePage } from "@inertiajs/react";
+import { index } from "@/wayfinder/http/handlers/posts";
+
+const { url } = usePage(); // "/posts?status=live&page=1"
+
+index.url({ query: { page: 2 } }); // "/posts?page=2"
+index.url({ from: url, mergeQuery: { page: 3 } }); // "/posts?status=live&page=3"
 ```
 
 When the handler reads its [query string](requests.md#query-string-input) with `Query`, TypeScript checks the values you pass. For example, given this handler:
@@ -318,13 +323,14 @@ pub async fn store(Valid(input): Valid<NewPost>) -> Redirect {
 }
 ```
 
-So your frontend imports `NewPost` from the same file as `store`, and may pass it to Inertia's `useForm`:
+To build the form in an Inertia component, use `Input<typeof store>`. Wayfinder gets the input type from the handler's `Valid<NewPost>` or `ValidRequest<NewPost>` argument, so the form follows the handler even if you rename or move `NewPost`:
 
 ```ts
 import { useForm } from "@inertiajs/react";
-import { store, type NewPost } from "@/wayfinder/http/handlers/posts";
+import type { Input } from "@/wayfinder";
+import { store } from "@/wayfinder/http/handlers/posts";
 
-const form = useForm<NewPost>({ title: "", tags: [] });
+const form = useForm<Input<typeof store>>({ title: "", tags: [] });
 
 form.submit(store());
 ```
@@ -364,16 +370,16 @@ export default function Show({ post, canEdit }: ShowProps) {
 
 We suggest naming each props struct after its handler, such as `IndexProps` or `ShowProps`, and keeping it next to the handler. When several handlers render the same page, such as `create` and `edit` sharing a form, name it after the page instead, such as `PostFormProps`. The same works for any other data your frontend receives: add `Wayfinder` next to `Serialize`, and the type is written next to where you define it.
 
-When a field holds something Laravel can't describe, its type is `unknown`, with a comment naming the field's Rust type, so your generated files always compile. You may also describe a type yourself by implementing the `TypeScript` trait, which returns its TypeScript type:
+When Laravel can't describe a field's type, Wayfinder writes `unknown`. If your type implements `Serialize` by hand, you may describe the value it writes. For example, a price that serializes as a whole number of cents uses `Type::Integer`:
 
 ```rust
-use laravel::wayfinder::{TypeScript, Types};
+use laravel::wayfinder::{Describe, Type, Types};
 
 pub struct Cents(u64);
 
-impl TypeScript for Cents {
-    fn typescript(_: &mut Types) -> String {
-        "number".to_owned()
+impl Describe for Cents {
+    fn describe(_: &mut Types) -> Type {
+        Type::Integer
     }
 }
 ```
@@ -381,10 +387,10 @@ impl TypeScript for Cents {
 <a name="shared-data"></a>
 ### Shared data
 
-Data that you [share with every page](inertia.md#shared-data), such as the logged-in user, may be typed too. Return a struct from your `HandleInertiaRequests` middleware's `share` method, and mark it with `#[wayfinder(shared)]`:
+Your navigation bar may need the logged-in user on every page. To give `usePage().props` a type for the [data you share](inertia.md#shared-data), mark a struct with `#[wayfinder(shared)]`. In your middleware's `share` method, call `into_props()` to turn that struct into Inertia props:
 
 ```rust
-use laravel::inertia;
+use laravel::inertia::{self, IntoProps, Props};
 use laravel::prelude::*;
 use laravel::wayfinder::Wayfinder;
 
@@ -398,16 +404,18 @@ pub struct SharedProps {
 }
 
 impl inertia::Middleware for HandleInertiaRequests {
-    async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
-        Ok(SharedProps {
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
+        let props = SharedProps {
             name: laravel::config().app.name.clone(),
             user: request.user().await?,
-        })
+        };
+
+        Ok(props.into_props()?)
     }
 }
 ```
 
-Laravel writes `SharedProps` like any other type, and also writes `inertia.d.ts`, which tells Inertia that every page receives it. So `usePage` is typed in every component without importing anything:
+Wayfinder writes `SharedProps` into Inertia's configuration in `inertia.d.ts`. In any component, TypeScript now knows that `user` is a `User` or `null`:
 
 ```tsx
 import { usePage } from "@inertiajs/react";
@@ -415,14 +423,14 @@ import { usePage } from "@inertiajs/react";
 const { user } = usePage().props;
 ```
 
-Only one struct may be shared with every page, so `wayfinder:generate` fails if you mark more than one. Marking a struct works without the `wayfinder` feature too, so you may return it from `share` either way.
+Mark only one struct with `#[wayfinder(shared)]`. The attribute tells Wayfinder which type to generate. Your middleware still decides what to send.
 
 <a name="broadcasting"></a>
 ## Broadcasting
 
 When your application [broadcasts events](broadcasting.md), Laravel writes a function for each of your channels and a type for each event's payload, so listening with Echo is typed from end to end.
 
-Each channel's function is named after its authorization callback, just like route functions are named after handlers. So the `post` callback in `src/routes/channels.rs` becomes `post`, imported from `@/wayfinder/routes/channels`. Its parameters are typed the same way a route's are, so a model parameter accepts the model or its route key:
+Wayfinder names each channel function after its authorization callback. For example, the `post` callback in `src/routes/channels.rs` becomes `post`, imported from `@/wayfinder/routes/channels`. You may pass the model or its route key:
 
 ```rust
 pub fn routes(channel: &mut Channels) {
@@ -445,7 +453,7 @@ useEcho(postChannel(post), "PostPublished", (event) => {
 
 Each event that lists its channels in `#[event(broadcast(..))]` has a type for its payload, written next to your other types, such as `@/wayfinder/events`. The type follows the same rules as the payload itself, so it has the event's `pub` fields, renamed with `#[event(rename = "..")]` and without those marked `#[event(skip)]`.
 
-Laravel also writes `echo.d.ts`, which tells Echo the payload of each event by the name you listen for, so `useEcho` types your callback's `event` without a type parameter. An event with a dot in its name, such as `order.shipped`, is listed with its leading dot, `.order.shipped`, just as you listen for it.
+Laravel also writes `echo.d.ts`, which gives Echo the payload type for each event name. If the name contains a dot, such as `order.shipped`, listen for `.order.shipped` so Echo uses the exact name.
 
 Channels registered with closures are left out, as are events that [build their own payload](broadcasting.md#custom-broadcasts), since Laravel can't know their shape. Two events that broadcast under the same name can't be told apart, so `wayfinder:generate` fails and names both of them.
 
@@ -477,7 +485,7 @@ Laravel reads the names from your `.env.example` and `.env` files, in your appli
 <a name="matching-your-json"></a>
 ## Matching your JSON
 
-The types always match the JSON your application sends and receives, so when you rename or skip a field for JSON, the TypeScript changes with it:
+Wayfinder reads Serde attributes to find out which fields your application sends or accepts and what it calls them:
 
 | Attribute | In TypeScript |
 | --- | --- |
@@ -489,7 +497,7 @@ The types always match the JSON your application sends and receives, so when you
 | `#[serde(default)]` | In form input, the field is optional. |
 | `#[serde(flatten)]` | The inner value's fields are merged into the outer one. |
 | `#[serde(tag = "..")]`, `#[serde(untagged)]` | The enum has the shape its JSON has, such as `{ type: "linked"; href: string }`. |
-| `#[serde(with = "..")]` | The field is `unknown`, since only your function knows its JSON. |
+| `#[serde(with = "..")]` | The field is `unknown`, since your function determines its JSON. |
 
 <a name="leaving-things-out"></a>
 ## Leaving things out
@@ -503,7 +511,7 @@ pub async fn stripe(request: Request) -> StatusCode {
 }
 ```
 
-You may leave out a model, an enum, or any other type the same way, with `#[wayfinder(ignore)]`. Types that refer to it have `unknown` in its place:
+To leave out a model, enum, or struct, use `#[wayfinder(ignore)]`. Types that refer to it have `unknown` in its place:
 
 ```rust
 #[derive(Serialize, Wayfinder)]

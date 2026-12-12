@@ -4,7 +4,7 @@
 
 extern crate proc_macro;
 
-pub mod typescript;
+pub mod describe;
 
 use std::fmt::Display;
 

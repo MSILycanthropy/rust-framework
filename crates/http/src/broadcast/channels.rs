@@ -493,15 +493,21 @@ impl crate::routing::Routing {
             let mut channels = Channels::default();
             register(&mut channels);
             #[cfg(feature = "wayfinder")]
-            let info = channels.routes.iter().map(|route| crate::routing::ChannelInfo {
-                presence: route.kind == Kind::Presence,
-                pattern: route.pattern.clone(),
-                handler: route.handler,
-                extractors: Arc::clone(&route.extractors),
-            }).collect();
-            let route = routes.post("/broadcasting/auth", channels).scope_bindings();
+            let info = channels
+                .routes
+                .iter()
+                .map(|route| crate::routing::ChannelInfo {
+                    presence: route.kind == Kind::Presence,
+                    pattern: route.pattern.clone(),
+                    handler: route.handler,
+                    extractors: Arc::clone(&route.extractors),
+                })
+                .collect();
+            let _route = routes.post("/broadcasting/auth", channels).scope_bindings();
             #[cfg(feature = "wayfinder")]
-            { route.channels = info; }
+            {
+                _route.channels = info;
+            }
         })
     }
 }

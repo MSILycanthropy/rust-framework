@@ -86,17 +86,14 @@ pub trait Middleware: Send + Sync + 'static {
     /// runs again, so that the error page has the shared props too. A shared prop that fails on
     /// the error page is left out of that page.
     ///
-    /// It returns [`Props`], or a struct marked `#[wayfinder(shared)]`, from which
-    /// `wayfinder:generate` types the shared props of every page.
-    ///
     /// ```
     /// use laravel::http::Request;
-    /// use laravel::inertia::{self, props};
+    /// use laravel::inertia::{self, Props, props};
     ///
     /// struct HandleInertiaRequests;
     ///
     /// impl inertia::Middleware for HandleInertiaRequests {
-    ///     async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
+    ///     async fn share(&self, request: &Request) -> laravel::Result<Props> {
     ///         let session = request.session()?.clone();
     ///
     ///         Ok(props! {
@@ -114,7 +111,7 @@ pub trait Middleware: Send + Sync + 'static {
     /// An error fails the request. The error renders the same way as errors outside Inertia,
     /// with the application's error views or the built-in page. It doesn't render with
     /// [`error_page`](Self::error_page), because that page would share the same failing props.
-    fn share(&self, request: &Request) -> impl Future<Output = Result<impl Shared>> + Send {
+    fn share(&self, request: &Request) -> impl Future<Output = Result<Props>> + Send {
         let _ = request;
         async { Ok(Props::new()) }
     }
@@ -140,20 +137,6 @@ pub trait Middleware: Send + Sync + 'static {
     fn error_page(&self) -> Option<&str> {
         None
     }
-}
-
-/// What [`Middleware::share`] returns: [`Props`], or a struct marked `#[wayfinder(shared)]`.
-///
-/// A middleware that names its return type, such as `laravel::Result<Props>`, rather than
-/// `laravel::Result<impl inertia::Shared>`, still works, though Rust warns about it with its
-/// `refining_impl_trait` lint.
-pub trait Shared: IntoProps + Send {}
-
-impl Shared for Props {}
-
-/// The props that [`Middleware::share`] returns.
-async fn shared_props<M: Middleware>(middleware: &M, request: &Request) -> Result<Props> {
-    Ok(middleware.share(request).await?.into_props()?)
 }
 
 /// Adapts an Inertia [`Middleware`] into middleware for a group, as
@@ -731,7 +714,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
 
         let layer = InertiaLayer::new(middleware.configure(config(middleware, &failure, &request)))
             .session(|parts| parts.extensions.get::<crate::session::Session>().cloned());
-        let shared = shared_props(&**middleware, &request).await?;
+        let shared = middleware.share(&request).await?;
         let error_page = middleware.error_page().map(str::to_owned);
         let session = request.extension::<crate::session::Session>().cloned();
 
@@ -859,7 +842,7 @@ async fn render_prop_failure<M: Middleware>(
     if middleware.error_page().is_some()
         && let Some(inertia) = parts.extensions.get::<::inertia::Inertia>()
     {
-        match shared_props(middleware, &request).await {
+        match middleware.share(&request).await {
             Ok(shared) => {
                 // A shared prop that failed once can fail again, and the error page must still render...
                 for (key, prop) in shared {

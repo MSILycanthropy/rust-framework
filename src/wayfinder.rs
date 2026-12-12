@@ -13,3 +13,29 @@
 pub use laravel_core::wayfinder::*;
 /// Describe a type for `wayfinder:generate`, following its Serde attributes.
 pub use laravel_rust_macros::Wayfinder;
+
+// A nested input describes its fields but can't appear in Valid or ValidRequest without authorization...
+#[cfg(feature = "wayfinder")]
+#[doc(hidden)]
+pub mod __input {
+    use std::any::TypeId;
+
+    use super::__private::Probe;
+    use crate::validation::{Valid, ValidRequest, ValidatesRequest};
+
+    pub trait Input {
+        fn extractors(self) -> &'static [TypeId];
+    }
+
+    impl<T: ValidatesRequest + 'static> Input for &Probe<T> {
+        fn extractors(self) -> &'static [TypeId] {
+            const { &[TypeId::of::<Valid<T>>(), TypeId::of::<ValidRequest<T>>()] }
+        }
+    }
+
+    impl<T> Input for &&Probe<T> {
+        fn extractors(self) -> &'static [TypeId] {
+            &[]
+        }
+    }
+}

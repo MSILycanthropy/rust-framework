@@ -16,6 +16,8 @@ mod redirect;
 mod request;
 mod resource;
 mod router;
+#[cfg(feature = "wayfinder")]
+mod signature;
 #[doc(hidden)]
 pub mod signed;
 #[doc(hidden)]

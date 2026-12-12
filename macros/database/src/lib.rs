@@ -27,41 +27,38 @@ pub fn from_row(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Json, attributes(wayfinder))]
 pub fn json(input: TokenStream) -> TokenStream {
     expand(input, |input: syn::DeriveInput| {
-        with_typescript(&input.clone(), Ok(binding::expand_json(input)))
+        with_description(&input.clone(), Ok(binding::expand_json(input)))
     })
 }
 
 #[proc_macro_derive(Enum, attributes(wayfinder))]
 pub fn database_enum(input: TokenStream) -> TokenStream {
     expand(input, |input: syn::DeriveInput| {
-        with_typescript(&input.clone(), binding::expand_enum(input))
+        with_description(&input.clone(), binding::expand_enum(input))
     })
 }
 
 #[proc_macro_derive(Newtype, attributes(wayfinder))]
 pub fn newtype(input: TokenStream) -> TokenStream {
     expand(input, |input: syn::DeriveInput| {
-        with_typescript(&input.clone(), binding::expand_newtype(input))
+        with_description(&input.clone(), binding::expand_newtype(input))
     })
 }
 
 #[proc_macro_derive(Embed, attributes(wayfinder))]
 pub fn embeddable(input: TokenStream) -> TokenStream {
     expand(input, |input: syn::DeriveInput| {
-        with_typescript(&input.clone(), embeddable::expand(input))
+        with_description(&input.clone(), embeddable::expand(input))
     })
 }
 
-/// The derive's expansion, then the type's TypeScript for `wayfinder:generate`.
-fn with_typescript(
+/// Expand the derive and describe the value it writes.
+fn with_description(
     input: &syn::DeriveInput,
     expansion: syn::Result<proc_macro2::TokenStream>,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let mut expansion = expansion?;
-    expansion.extend(syntax::typescript::expand(
-        input,
-        &syntax::typescript::Options::default(),
-    )?);
+    expansion.extend(syntax::describe::expand(input, &syntax::describe::Options::default())?);
     Ok(expansion)
 }
 

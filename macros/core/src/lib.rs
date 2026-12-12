@@ -54,19 +54,19 @@ pub fn wayfinder(input: TokenStream) -> TokenStream {
             quote::quote! {
                 ::laravel::__inventory::submit! {
                     ::laravel::wayfinder::__Argument {
-                        type_id: ::core::any::TypeId::of::<::laravel::routing::Params<#name>>,
+                        extractors: || const { &[::core::any::TypeId::of::<::laravel::routing::Params<#name>>()] },
                         describe: |__types| ::laravel::wayfinder::__Role::Params(
-                            <#name as ::laravel::wayfinder::TypeScript>::__fields(__types).unwrap_or_default(),
+                            <#name as ::laravel::wayfinder::Describe>::describe(__types),
                         ),
                     }
                 }
             }
         });
-        let options = syntax::typescript::Options {
+        let options = syntax::describe::Options {
             extra: extra.unwrap_or_default(),
             ..Default::default()
         };
-        syntax::typescript::expand(&input, &options)
+        syntax::describe::expand(&input, &options)
     })
 }
 

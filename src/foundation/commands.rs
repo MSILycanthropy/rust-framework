@@ -154,7 +154,6 @@ struct WayfinderGenerate {
 #[crate::console::command]
 impl WayfinderGenerate {
     async fn handle(self, app: &Application, console: &mut Console) -> crate::Result<u8> {
-        use crate::ErrorContext as _;
         use crate::routing::wayfinder::{generate, sync};
 
         let files = match generate(app.routes(), &app.config().app.base_path) {
@@ -164,7 +163,7 @@ impl WayfinderGenerate {
                 return Ok(1);
             }
         };
-        let changes = sync(&self.path, &files, !self.check)
+        let changes = sync(&app.config().app.base_path.join(&self.path), &files, !self.check)
             .with_context(|| format!("failed to generate TypeScript in `{}`", self.path.display()))?;
 
         if !self.check {
@@ -207,17 +206,18 @@ impl WayfinderGenerate {
 fn refresh_wayfinder(app: &Application, console: &mut Console) {
     use crate::routing::wayfinder::{DEFAULT_PATH, generate, sync};
 
-    if !app.config().app.env.is_local() || !Path::new("resources/js").is_dir() {
+    let base = &app.config().app.base_path;
+    if !app.config().app.env.is_local() || !base.join("resources/js").is_dir() {
         return;
     }
-    let files = match generate(app.routes(), &app.config().app.base_path) {
+    let files = match generate(app.routes(), base) {
         Ok(files) => files,
         Err(error) => {
             console.warn(format!("Wayfinder couldn't update `{DEFAULT_PATH}`: {error}"));
             return;
         }
     };
-    match sync(Path::new(DEFAULT_PATH), &files, true) {
+    match sync(&base.join(DEFAULT_PATH), &files, true) {
         Ok(changes) if changes.is_empty() => {}
         Ok(changes) => console.info(format!(
             "Updated {} TypeScript files in `{DEFAULT_PATH}`.",

@@ -34,7 +34,7 @@ impl Parse for Input {
 }
 
 pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStream> {
-    let typescript_options = crate::syntax::typescript::take(&mut item)?;
+    let description_options = crate::syntax::describe::take(&mut item)?;
     let Fields::Named(fields) = &mut item.fields else {
         return Err(syn::Error::new_spanned(
             &item.ident,
@@ -50,17 +50,35 @@ pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStr
         }
     }
     // A JSON column that requests also fill is described by its column's derive...
-    let typescript = if crate::syntax::typescript::derived(&item.attrs) {
+    let describe = if crate::syntax::describe::derived(&item.attrs) {
         TokenStream::new()
     } else {
-        crate::syntax::typescript::expand(
+        crate::syntax::describe::expand(
             &item.clone().into(),
-            &crate::syntax::typescript::Options {
+            &crate::syntax::describe::Options {
                 input: true,
-                ..typescript_options
+                ..description_options
             },
         )?
     };
+    let arguments = item.generics.params.is_empty().then(|| {
+        let name = &item.ident;
+        quote! {
+            ::laravel::__wayfinder! {
+                ::laravel::__inventory::submit! {
+                    ::laravel::wayfinder::__Argument {
+                        extractors: || {
+                            use ::laravel::wayfinder::__input::Input as _;
+                            (&::laravel::wayfinder::__private::Probe::<#name>::new()).extractors()
+                        },
+                        describe: |types| ::laravel::wayfinder::__Role::Input(
+                            <#name as ::laravel::wayfinder::Describe>::describe(types),
+                        ),
+                    }
+                }
+            }
+        }
+    });
     let fill = input
         .fills
         .map(|model| quote!(#[derive(::laravel::model::Fill)] #[fills(#model)]));
@@ -70,7 +88,8 @@ pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStr
         #[serde(crate = "::laravel::validation::__private::serde")]
         #fill
         #item
-        #typescript
+        #describe
+        #arguments
     })
 }
 

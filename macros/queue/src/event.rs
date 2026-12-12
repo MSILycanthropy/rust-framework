@@ -1,4 +1,4 @@
-use laravel_rust_macro_support::typescript::docs;
+use laravel_rust_macro_support::describe::{describe, docs};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::HashSet;
@@ -207,15 +207,15 @@ impl Broadcast {
                 payload.insert(::std::string::String::from(#key), ::laravel::broadcast::__serde_json::to_value(&self.#ident)?);
             });
             let rust = ident.unraw().to_string();
-            let ty = &field.ty;
+            let ty = describe(&field.ty);
             let docs = docs(&field.attrs);
             typed.push(quote! {
-                ::laravel::wayfinder::__Field {
-                    rust: ::std::string::String::from(#rust),
-                    name: ::std::string::String::from(#key),
-                    ty: (&::laravel::wayfinder::__private::Probe::<#ty>::new()).__typescript(__types),
+                ::laravel::wayfinder::Field {
+                    rust: #rust,
+                    name: #key,
+                    ty: #ty,
                     optional: false,
-                    docs: ::std::string::String::from(#docs),
+                    docs: #docs,
                 }
             });
         }
@@ -246,14 +246,12 @@ impl Broadcast {
                 }
 
                 ::laravel::__wayfinder! {
-                    impl ::laravel::wayfinder::TypeScript for #name {
-                        fn typescript(__types: &mut ::laravel::wayfinder::Types) -> ::std::string::String {
-                            #[allow(unused_imports)]
-                            use ::laravel::wayfinder::__private::{Typed as _, Untyped as _};
+                    impl ::laravel::wayfinder::Describe for #name {
+                        fn describe(__types: &mut ::laravel::wayfinder::Types) -> ::laravel::wayfinder::Type {
                             __types.declare::<Self>(
                                 ::core::concat!(::core::module_path!(), "::", #name_text),
                                 #event_docs,
-                                |__types| ::laravel::wayfinder::__private::object(&[#(#typed),*], &[]),
+                                |__types| ::laravel::wayfinder::Type::Object(::std::vec![#(#typed),*]),
                             )
                         }
                     }
@@ -262,7 +260,7 @@ impl Broadcast {
                         ::laravel::wayfinder::__Event {
                             name: #broadcast_name,
                             path: ::core::concat!(::core::module_path!(), "::", #name_text),
-                            describe: <#name as ::laravel::wayfinder::TypeScript>::typescript,
+                            describe: <#name as ::laravel::wayfinder::Describe>::describe,
                         }
                     }
                 }

@@ -27,7 +27,7 @@ const DASHBOARD_HEAD: [&str; 3] = [
 struct HandleInertiaRequests;
 
 impl inertia::Middleware for HandleInertiaRequests {
-    async fn share(&self, request: &Request) -> laravel::Result<impl inertia::Shared> {
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
         if request.uri().path() == "/shared-head" {
             return Ok(props! { "head" => ["<img src=x onerror=alert(1)>"] });
         }

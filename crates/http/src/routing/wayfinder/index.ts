@@ -8,35 +8,27 @@ export type QueryParams = {
 
 export type Method = "get" | "head" | "post" | "put" | "patch" | "delete" | "options" | "trace" | "connect";
 
-export type RouteDefinition<TMethod extends Method | Method[]> = {
+declare const input: unique symbol;
+
+export type RouteDefinition<TMethod extends Method, TInput = never> = {
     url: string;
-} & (TMethod extends Method[] ? { methods: TMethod } : { method: TMethod });
+    method: TMethod;
+    readonly [input]?: TInput;
+};
+
+/** The fields accepted by the handler, for example `useForm<Input<typeof posts.store>>()`. */
+export type Input<T extends (...args: never[]) => RouteDefinition<Method, unknown>> =
+    ReturnType<T> extends RouteDefinition<Method, infer TInput> ? TInput : never;
 
 export type RouteFormDefinition<TMethod extends "get" | "post"> = {
     action: string;
     method: TMethod;
 };
 
-/**
- * The query string of a URL: `query` replaces it, and `mergeQuery` merges into the current page's.
- */
-export type RouteQueryOptions<TQuery = QueryParams> = {
-    query?: TQuery;
-    mergeQuery?: Partial<TQuery>;
-};
-
-/**
- * The options of a form that sends `method`, which HTML forms can't, as `_method`.
- */
-export const formSafeOptions = <TQuery>(
-    method: Method,
-    options?: RouteQueryOptions<TQuery>,
-): RouteQueryOptions<QueryParams> => ({
-    [options?.mergeQuery ? "mergeQuery" : "query"]: {
-        _method: method.toUpperCase(),
-        ...((options?.query ?? options?.mergeQuery) as QueryParams | undefined),
-    },
-});
+/** Pass the page URL explicitly so the server and browser generate the same links. */
+export type RouteQueryOptions<TQuery = QueryParams> =
+    | { query?: TQuery; mergeQuery?: never; from?: never }
+    | { mergeQuery: Partial<TQuery>; from: string; query?: never };
 
 const queryValue = (value: QueryParamValue): string => {
     if (value === true) {
@@ -65,16 +57,16 @@ const appendQuery = (params: URLSearchParams, key: string, value: unknown): void
 /**
  * The query string for the options, with its `?`, or nothing.
  */
-export const queryParams = <TQuery>(options?: RouteQueryOptions<TQuery>): string => {
-    const query = (options?.query ?? options?.mergeQuery) as Record<string, unknown> | undefined;
-    if (!query) {
+export const queryParams = <TQuery>(options?: RouteQueryOptions<TQuery>, method?: Method): string => {
+    if (!options && !method) {
         return "";
     }
 
-    const merging = options?.mergeQuery !== undefined;
-    const params = new URLSearchParams(merging && typeof window !== "undefined" ? window.location.search : "");
-    for (const key in query) {
-        if (merging) {
+    const params = options?.from === undefined
+        ? new URLSearchParams()
+        : new URL(options.from, "https://localhost").searchParams;
+    for (const [key, value] of Object.entries(options?.query ?? options?.mergeQuery ?? {})) {
+        if (options?.from !== undefined) {
             const stale: string[] = [];
             params.forEach((_, existing) => {
                 if (existing === key || existing.startsWith(`${key}[`)) {
@@ -83,7 +75,10 @@ export const queryParams = <TQuery>(options?: RouteQueryOptions<TQuery>): string
             });
             stale.forEach((existing) => params.delete(existing));
         }
-        appendQuery(params, key, query[key]);
+        appendQuery(params, key, value);
+    }
+    if (method) {
+        params.set("_method", method.toUpperCase());
     }
 
     const string = params.toString();

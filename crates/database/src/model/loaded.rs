@@ -423,9 +423,9 @@ macro_rules! single {
         // A loaded relation serializes as its model, which `wayfinder:generate` writes as an
         // optional field of the parent...
         crate::__wayfinder! {
-            impl<T: crate::wayfinder::TypeScript> crate::wayfinder::TypeScript for $name<T> {
-                fn typescript(types: &mut crate::wayfinder::Types) -> String {
-                    T::typescript(types)
+            impl<T: crate::wayfinder::Describe> crate::wayfinder::Describe for $name<T> {
+                fn describe(types: &mut crate::wayfinder::Types) -> ::laravel::wayfinder::Type {
+                    T::describe(types)
                 }
             }
         }
@@ -645,11 +645,11 @@ macro_rules! list {
         unsafe impl<T: Model $(, $join: JoinItem<T>)?> Sync for $name<T $(, $join)?> {}
 
         crate::__wayfinder! {
-            impl<T: crate::wayfinder::TypeScript $(, $join: JoinItem<T> + 'static)?> crate::wayfinder::TypeScript
+            impl<T: crate::wayfinder::Describe $(, $join: JoinItem<T> + 'static)?> crate::wayfinder::Describe
                 for $name<T $(, $join)?>
             {
-                fn typescript(types: &mut crate::wayfinder::Types) -> String {
-                    format!("{}[]", crate::wayfinder::__private::grouped(T::typescript(types)))
+                fn describe(types: &mut crate::wayfinder::Types) -> ::laravel::wayfinder::Type {
+                    crate::wayfinder::Type::Array(Box::new(T::describe(types)))
                 }
             }
         }

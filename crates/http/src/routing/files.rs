@@ -120,8 +120,7 @@ impl Routing {
             files.fallbacks.extend(router.fallbacks.into_iter().map(in_api));
         }
 
-        for (group, registrar, register) in self.files {
-            let application = self.application.is_none_or(|app| app == registrar).then_some(registrar);
+        for (group, _registrar, register) in self.files {
             let mut router = Router::default();
 
             match group {
@@ -131,7 +130,11 @@ impl Routing {
 
             let in_group = |route| Route {
                 group,
-                application,
+                #[cfg(feature = "wayfinder")]
+                application: self
+                    .application
+                    .is_none_or(|app| app == _registrar)
+                    .then_some(_registrar),
                 ..route
             };
             files.routes.extend(router.routes.into_iter().map(in_group));

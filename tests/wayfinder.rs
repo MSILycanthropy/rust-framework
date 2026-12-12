@@ -1,6 +1,6 @@
 //! The TypeScript that the framework's macros describe for `wayfinder:generate`.
 
-use laravel::wayfinder::Types;
+use laravel::testing::MakesConsoleRequests;
 
 mod models {
     use laravel::model::{BelongsTo, HasMany, model};
@@ -74,7 +74,10 @@ mod http {
         pub status: Option<PostStatus>,
     }
 
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the generated union includes variants the test never constructs"
+    )]
     #[derive(Serialize, Wayfinder)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum Notice {
@@ -124,20 +127,49 @@ mod http {
     }
 }
 
-/// The file of the top-level module `path`, such as `models`, as `wayfinder:generate` writes it.
-fn module(path: &str) -> String {
+#[test]
+fn descriptions_preserve_wire_types_before_rendering_typescript() {
+    use laravel::wayfinder::{Describe, Type, Types, Wayfinder};
+
+    #[laravel::input]
+    struct Price {
+        cents: u64,
+        discount: Option<f64>,
+    }
+
+    #[derive(serde::Serialize, Wayfinder)]
+    struct Category {
+        parent: Option<Box<Category>>,
+    }
+
     let mut types = Types::default();
-    types.declare_all();
-    let modules = types.modules().unwrap();
-    modules
-        .get(path)
-        .unwrap_or_else(|| panic!("no module `{path}`: {:?}", modules.keys().collect::<Vec<_>>()))
-        .render(path)
+    let price = Price::describe(&mut types);
+    let category = Category::describe(&mut types);
+    let fields = types.fields(&price).unwrap();
+    assert_eq!(fields[0].ty, Type::Integer);
+    assert!(!fields[0].optional);
+    assert_eq!(fields[1].ty, Type::Nullable(Box::new(Type::Number)));
+    assert!(fields[1].optional);
+
+    let parent = &types.fields(&category).unwrap()[0];
+    assert!(!parent.optional);
+    assert_eq!(parent.ty, Type::Nullable(Box::new(category.clone())));
+    assert_eq!(types.declarations().count(), 2);
 }
 
-#[test]
-fn models_declare_their_serialized_columns_and_loaded_relations() {
-    let models = module("models");
+/// The file of the top-level module `path`, such as `models`, as `wayfinder:generate` writes it.
+async fn module(path: &str) -> String {
+    let base = tempfile::tempdir().unwrap();
+    generated_app(base.path())
+        .command("wayfinder:generate")
+        .await
+        .assert_successful();
+    std::fs::read_to_string(base.path().join(format!("resources/js/wayfinder/{path}.ts"))).unwrap()
+}
+
+#[tokio::test]
+async fn models_declare_their_serialized_columns_and_loaded_relations() {
+    let models = module("models").await;
 
     assert!(
         models.contains(
@@ -169,9 +201,9 @@ export type Post = {
     assert!(!models.contains("import"), "{models}");
 }
 
-#[test]
-fn enums_are_a_constant_and_a_type_of_the_same_name() {
-    let models = module("models");
+#[tokio::test]
+async fn enums_are_a_constant_and_a_type_of_the_same_name() {
+    let models = module("models").await;
 
     assert!(
         models.contains(
@@ -181,12 +213,12 @@ fn enums_are_a_constant_and_a_type_of_the_same_name() {
     );
 }
 
-#[test]
-fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
-    let http = module("http");
+#[tokio::test]
+async fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
+    let http = module("http").await;
 
     assert!(
-        http.starts_with("import type { PostStatus } from \"./models\";\n"),
+        http.contains("import type { PostStatus } from \"./models\";\n"),
         "{http}"
     );
     assert!(
@@ -201,9 +233,9 @@ fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
     );
 }
 
-#[test]
-fn derived_types_follow_tagging_skipping_flattening_and_renames() {
-    let http = module("http");
+#[tokio::test]
+async fn derived_types_follow_tagging_skipping_flattening_and_renames() {
+    let http = module("http").await;
 
     assert!(
         http.contains(
@@ -213,7 +245,7 @@ fn derived_types_follow_tagging_skipping_flattening_and_renames() {
     );
     assert!(
         http.contains(
-            "export type Notice = {\n    type: \"plain\";\n    text: string;\n} | {\n    type: \"linked\";\n    text: string;\n    href: string;\n} | { type: \"cleared\" };"
+            "export type Notice = {\n    type: \"plain\";\n    text: string;\n} | {\n    type: \"linked\";\n    text: string;\n    href: string;\n} | {\n    type: \"cleared\";\n};"
         ),
         "{http}"
     );
@@ -248,19 +280,22 @@ mod handlers {
             ""
         }
 
-        pub async fn update(_post: Post, Valid(_input): Valid<NewPost>) -> &'static str {
+        pub async fn update(_post: Post, _input: laravel::validation::ValidRequest<NewPost>) -> &'static str {
             ""
         }
 
-        #[allow(dead_code)]
+        pub async fn revision(Params(id): Params<u64>) -> String {
+            id.to_string()
+        }
+
         #[derive(Deserialize, Wayfinder)]
         pub struct ArchiveParams {
             pub year: Option<u16>,
             pub month: Option<u8>,
         }
 
-        pub async fn archive(Params(_params): Params<ArchiveParams>) -> &'static str {
-            ""
+        pub async fn archive(Params(params): Params<ArchiveParams>) -> String {
+            format!("{:?}/{:?}", params.year, params.month)
         }
 
         pub async fn feed() -> &'static str {
@@ -284,7 +319,7 @@ mod events {
     use crate::models::PostStatus;
 
     /// A post went live.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the public payload fields are read")]
     #[derive(Event)]
     #[event(broadcast(private = "posts.{post_id}"))]
     pub struct PostPublished {
@@ -298,7 +333,6 @@ mod events {
         pub(crate) note: String,
     }
 
-    #[allow(dead_code)]
     #[derive(Event)]
     #[event(broadcast(name = "post.archived", public = "posts"))]
     pub struct PostArchived {
@@ -306,7 +340,6 @@ mod events {
     }
 
     /// An event that builds its own payload, which can't be typed.
-    #[allow(dead_code)]
     #[derive(Event)]
     #[event(broadcast)]
     pub struct PostEdited {
@@ -362,6 +395,7 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
                 route.post("/posts", posts::store);
                 route.get("/posts/{post}", posts::show);
                 route.put("/posts/{post:id}", posts::update);
+                route.get("/revisions/{revision}", posts::revision);
                 route.get("/archive/{year?}/{month?}", posts::archive);
                 route.get("/feed", posts::feed);
                 route.get("/feed.xml", posts::feed);
@@ -376,8 +410,6 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
 
 #[tokio::test]
 async fn generate_writes_route_functions_types_and_enum_constants() {
-    use laravel::testing::MakesConsoleRequests;
-
     let directory = tempfile::tempdir().unwrap();
     // `VITE_` variables come from `.env.example` and `.env`, so a machine without a `.env` still
     // has the ones `.env.example` lists...
@@ -406,20 +438,17 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "{posts}"
     );
     assert!(posts.contains(r#"args: { post: number | { id: number } }"#), "{posts}");
+    assert!(posts.contains("args: { revision: number }"), "{posts}");
     assert!(
         posts.contains(r#"__wayfinder.routeArgs(args, ["post"], { post: "slug" })"#),
         "{posts}"
     );
     // The query string has the handler's query type...
     assert!(posts.contains("RouteQueryOptions<PostFilters>"), "{posts}");
-    // Input keeps its own name, and is imported from its module only where a route function
-    // refers to it, as the query string's type...
+    assert!(posts.contains("RouteDefinition<\"post\", NewPost>"), "{posts}");
+    assert!(posts.contains("RouteDefinition<\"put\", NewPost>"), "{posts}");
     assert!(
-        !posts.contains("StoreRequest") && !posts.contains("IndexQuery"),
-        "{posts}"
-    );
-    assert!(
-        posts.contains("import type { PostFilters } from \"../http\";"),
+        posts.contains("import type { NewPost, PostFilters } from \"../http\";"),
         "{posts}"
     );
     assert!(posts.contains("import * as __wayfinder from \"../index\";"), "{posts}");
@@ -431,7 +460,7 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "{posts}"
     );
     assert!(posts.contains("export const deleteMethod = "), "{posts}");
-    assert!(posts.contains("formSafeOptions(\"delete\", options)"), "{posts}");
+    assert!(posts.contains("queryParams(options, \"delete\")"), "{posts}");
     assert!(!posts.contains("closure"), "{posts}");
     assert!(!posts.contains("webhook"), "{posts}");
     // The handler module's own types are next to its route functions...
@@ -464,6 +493,7 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "{channels}"
     );
     assert!(channels.contains("@channel presence teams.{team}.chat"), "{channels}");
+    assert!(channels.contains("args: { team: number }"), "{channels}");
     assert!(
         channels.contains("export const announcements = (): \"announcements\" => \"announcements\";"),
         "{channels}"
@@ -540,4 +570,12 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         .assert_failed()
         .assert_error_output_contains("didn't write it");
     assert_eq!(read("index.ts"), "export {};");
+
+    let utf16 = b"\xff\xfeA\0";
+    std::fs::write(directory.path().join("index.ts"), utf16).unwrap();
+    app.command(&command)
+        .await
+        .assert_failed()
+        .assert_error_output_contains("didn't write it");
+    assert_eq!(std::fs::read(directory.path().join("index.ts")).unwrap(), utf16);
 }
