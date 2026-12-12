@@ -4,7 +4,7 @@ use super::super::pattern::{Segment, encode_text};
 use super::super::signature::{Parameter, Signature};
 use super::super::{ChannelInfo, RouteInfo};
 use super::typescript::{key, literal};
-use crate::wayfinder::Type;
+use crate::wayfinder::{Type, Types};
 
 /// Write the export for a channel handler: a function that names its channel, or, for a handler
 /// of several channels, a dictionary of their functions by pattern.
@@ -46,8 +46,9 @@ pub(super) fn write_channels(
                 }
             }
             let shape = shape.join(".");
+            let prefix = if channel.presence { "presence-" } else { "private-" };
             let definition = if params.is_empty() {
-                format!("(): {} => {}", literal(&shape), literal(&shape))
+                format!("(): {0} => __wayfinder.channelName({0}, \"{prefix}\")", literal(&shape))
             } else {
                 let names: Vec<String> = params.iter().map(|param| literal(&param.name)).collect();
                 let keys: Vec<String> = params
@@ -55,7 +56,7 @@ pub(super) fn write_channels(
                     .filter_map(|param| Some(format!("{}: {}", key(&param.name), literal(param.key.as_ref()?))))
                     .collect();
                 format!(
-                    "(args: {}): `{shape}` => {{\n    const parsed = __wayfinder.routeArgs(args, [{}], {{ {} }});\n\n    return `{}`;\n}}",
+                    "(args: {}): `{shape}` => {{\n    const parsed = __wayfinder.routeArgs(args, [{}], {{ {} }});\n\n    return __wayfinder.channelName(`{}`, \"{prefix}\");\n}}",
                     args_type(params),
                     names.join(", "),
                     keys.join(", "),
@@ -85,6 +86,7 @@ pub(super) struct Spec {
     params: Vec<Param>,
     /// The type of the query string, for `{ query }`, from the handler's `Query<T>`.
     query: Option<String>,
+    query_required: bool,
     input: Option<String>,
 }
 
@@ -122,7 +124,7 @@ impl Param {
 }
 
 impl Spec {
-    pub fn of(route: &RouteInfo, signature: Signature, mut render: impl FnMut(&Type) -> String) -> Self {
+    pub fn of(route: &RouteInfo, signature: Signature, types: &Types, mut render: impl FnMut(&Type) -> String) -> Self {
         let methods = if route.methods == ["ANY"] {
             ["get", "head", "post", "put", "patch", "delete", "options"]
                 .map(str::to_owned)
@@ -136,6 +138,11 @@ impl Spec {
             uri: route.uri.clone(),
             domain: route.domain.clone(),
             params: Param::render(signature.parameters, &mut render),
+            query_required: signature
+                .query
+                .as_ref()
+                .and_then(|ty| types.fields(ty))
+                .is_some_and(|fields| fields.iter().any(|field| !field.optional)),
             query: signature.query.as_ref().map(&mut render),
             input: signature.input.as_ref().map(render),
         }
@@ -201,30 +208,19 @@ pub(super) fn write_handler(source: &mut String, function: &str, handler: &str, 
 /// Write the functions of a route, named after `local`, and return the expression of its export.
 fn write_route(source: &mut String, local: &str, spec: &Spec) -> String {
     let params = &spec.params;
-    let optional = if params.iter().all(|param| param.optional) {
-        "?"
-    } else {
-        ""
-    };
-    let (args, path_call) = if params.is_empty() {
-        (String::new(), format!("{local}$path()"))
-    } else {
-        (
-            format!("args{optional}: {}, ", args_type(params)),
-            format!("{local}$path(args)"),
-        )
-    };
-    let query = spec.query.as_deref().unwrap_or("__wayfinder.QueryParams");
-    let signature = format!("({args}options?: __wayfinder.RouteQueryOptions<{query}>)");
-    let call = if params.is_empty() { "options" } else { "args, options" };
-
-    if params.is_empty() {
+    let (args, path_call, call) = if params.is_empty() {
         let _ = writeln!(
             source,
             "const {local}$path = (): string => {};\n",
             path_expression(spec)
         );
+        (String::new(), format!("{local}$path()"), "options")
     } else {
+        let path_arg = match (params.iter().all(|param| param.optional), spec.query_required) {
+            (true, true) => format!("args: {} | undefined", args_type(params)),
+            (true, false) => format!("args?: {}", args_type(params)),
+            (false, _) => format!("args: {}", args_type(params)),
+        };
         let names: Vec<String> = params.iter().map(|param| literal(&param.name)).collect();
         let keys: Vec<String> = params
             .iter()
@@ -232,13 +228,16 @@ fn write_route(source: &mut String, local: &str, spec: &Spec) -> String {
             .collect();
         let _ = writeln!(
             source,
-            "const {local}$path = (args{optional}: {}): string => {{\n    const parsed = __wayfinder.routeArgs(args, [{}], {{ {} }});\n\n    return {};\n}};\n",
-            args_type(params),
+            "const {local}$path = ({path_arg}): string => {{\n    const parsed = __wayfinder.routeArgs(args, [{}], {{ {} }});\n\n    return {};\n}};\n",
             names.join(", "),
             keys.join(", "),
             path_expression(spec)
         );
-    }
+        (format!("{path_arg}, "), format!("{local}$path(args)"), "args, options")
+    };
+    let query = spec.query.as_deref().unwrap_or("__wayfinder.QueryParams");
+    let optional = if spec.query_required { "" } else { "?" };
+    let signature = format!("({args}options{optional}: __wayfinder.RouteQueryOptions<{query}>)");
     let _ = writeln!(
         source,
         "const {local}$url = {signature}: string => {path_call} + __wayfinder.queryParams(options);\n"

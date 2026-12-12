@@ -8,11 +8,11 @@
 //! Without the feature, the derives describe nothing, so a type may derive `Wayfinder` either
 //! way.
 
+/// Describe a type for `wayfinder:generate`, following its Serde attributes.
+pub use laravel_core::Wayfinder;
 #[cfg(feature = "wayfinder")]
 #[doc(inline)]
 pub use laravel_core::wayfinder::*;
-/// Describe a type for `wayfinder:generate`, following its Serde attributes.
-pub use laravel_rust_macros::Wayfinder;
 
 // A nested input describes its fields but can't appear in Valid or ValidRequest without authorization...
 #[cfg(feature = "wayfinder")]

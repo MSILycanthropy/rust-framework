@@ -74,6 +74,29 @@ mod http {
         pub status: Option<PostStatus>,
     }
 
+    #[laravel::input]
+    pub struct Handover {
+        #[serde(rename = "contactEmail")]
+        #[validate(required, email, confirmed)]
+        pub email: String,
+        #[validate(required.message("Choose a crew."))]
+        pub crew: Option<String>,
+        #[validate(required)]
+        pub note: Sometimes<Option<String>>,
+        #[validate(confirmed)]
+        pub password: Option<laravel::hash::Password>,
+        #[validate(required, confirmed)]
+        pub code: Option<String>,
+        pub code_confirmation: Option<String>,
+    }
+
+    #[derive(Serialize, Wayfinder)]
+    pub struct Board {
+        pub posts: laravel::pagination::Paginator<super::models::Post>,
+        pub recent: laravel::pagination::SimplePaginator<Post>,
+        pub feed: laravel::pagination::CursorPaginator<Post>,
+    }
+
     #[expect(
         dead_code,
         reason = "the generated union includes variants the test never constructs"
@@ -218,7 +241,7 @@ async fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
     let http = module("http").await;
 
     assert!(
-        http.contains("import type { PostStatus } from \"./models\";\n"),
+        http.contains("import type { Post, PostStatus } from \"./models\";\n"),
         "{http}"
     );
     assert!(
@@ -231,6 +254,25 @@ async fn inputs_and_queries_make_fields_that_may_be_left_out_optional() {
         http.contains("export type PostFilters = {\n    page?: number;\n    status?: PostStatus | null;\n};"),
         "{http}"
     );
+    assert!(http.contains("    contactEmail_confirmation: string;"), "{http}");
+    assert!(http.contains("    crew: string;"), "{http}");
+    assert!(http.contains("    note?: string;"), "{http}");
+    assert!(http.contains("    password_confirmation?: string | null;"), "{http}");
+    assert!(http.contains("    code_confirmation: string;"), "{http}");
+    assert_eq!(http.matches("    code_confirmation").count(), 1);
+}
+
+#[tokio::test]
+async fn pages_keep_their_item_types_and_nullable_metadata() {
+    let http = module("http").await;
+
+    assert!(http.contains("        data: Post[];"), "{http}");
+    assert_eq!(http.matches("        data: PostSummary[];").count(), 2);
+    assert_eq!(http.matches("        next_page_url: string | null;").count(), 3);
+    assert!(http.contains("        total: number;"), "{http}");
+    assert!(http.contains("            page?: number | null;"), "{http}");
+    assert!(http.contains("        current_page_url: string;"), "{http}");
+    assert!(http.contains("        next_cursor: string | null;"), "{http}");
 }
 
 #[tokio::test]
@@ -270,6 +312,19 @@ mod handlers {
 
         pub async fn index(Query(_filters): Query<PostFilters>) -> &'static str {
             ""
+        }
+
+        #[laravel::query]
+        pub struct Lookup {
+            pub code: String,
+        }
+
+        pub async fn lookup(Query(filters): Query<Lookup>) -> String {
+            filters.code
+        }
+
+        pub async fn search(Query(filters): Query<Lookup>) -> String {
+            filters.code
         }
 
         pub async fn show(_post: Post) -> &'static str {
@@ -392,6 +447,8 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 route.get("/posts", posts::index);
+                route.get("/lookup", posts::lookup);
+                route.get("/search/{scope?}", posts::search);
                 route.post("/posts", posts::store);
                 route.get("/posts/{post}", posts::show);
                 route.put("/posts/{post:id}", posts::update);
@@ -444,7 +501,18 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
         "{posts}"
     );
     // The query string has the handler's query type...
-    assert!(posts.contains("RouteQueryOptions<PostFilters>"), "{posts}");
+    assert!(
+        posts.contains("options?: __wayfinder.RouteQueryOptions<PostFilters>"),
+        "{posts}"
+    );
+    assert!(
+        posts.contains("lookup$url = (options: __wayfinder.RouteQueryOptions<Lookup>"),
+        "{posts}"
+    );
+    assert!(
+        posts.contains(" | undefined, options: __wayfinder.RouteQueryOptions<Lookup>"),
+        "{posts}"
+    );
     assert!(posts.contains("RouteDefinition<\"post\", NewPost>"), "{posts}");
     assert!(posts.contains("RouteDefinition<\"put\", NewPost>"), "{posts}");
     assert!(
@@ -488,14 +556,21 @@ async fn generate_writes_route_functions_types_and_enum_constants() {
     let channels = read("channels.ts");
     assert!(
         channels.contains(
-            "/**\n * @see wayfinder::channels::post\n * @channel private posts.{post}\n */\nexport const post = (args: { post: string | { slug: string } } | [string | { slug: string }] | string | { slug: string }): `posts.${string}` => {\n    const parsed = __wayfinder.routeArgs(args, [\"post\"], { post: \"slug\" });\n\n    return `posts.${__wayfinder.channelSegment(parsed[\"post\"], \"post\")}`;\n};"
+            r#"export const post = (args: { post: string | { slug: string } } | [string | { slug: string }] | string | { slug: string }): `posts.${string}`"#
+        ),
+        "{channels}"
+    );
+    assert!(
+        channels.contains(
+            r#"__wayfinder.channelName(`posts.${__wayfinder.channelSegment(parsed["post"], "post")}`, "private-")"#
         ),
         "{channels}"
     );
     assert!(channels.contains("@channel presence teams.{team}.chat"), "{channels}");
     assert!(channels.contains("args: { team: number }"), "{channels}");
+    assert!(channels.contains(r#".chat`, "presence-")"#), "{channels}");
     assert!(
-        channels.contains("export const announcements = (): \"announcements\" => \"announcements\";"),
+        channels.contains(r#"export const announcements = (): "announcements" => __wayfinder.channelName("announcements", "private-");"#),
         "{channels}"
     );
     assert!(!channels.contains("drafts"), "{channels}");

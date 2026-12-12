@@ -78,6 +78,15 @@ laravel wayfinder:generate
 
 The command only reads your routes and types. It doesn't connect to your database or start any of your application's services, so you may run it on any machine, including a build server.
 
+If you use Vite Plus, add `resources/js/wayfinder/**` to `fmt.ignorePatterns` in `vite.config.ts`. Otherwise, `vp fmt` may rewrite the generated files and cause `wayfinder:generate --check` to fail:
+
+```ts
+fmt: {
+    // ...
+    ignorePatterns: ['**/*.md', 'resources/views/**', 'resources/js/wayfinder/**'],
+},
+```
+
 <a name="where-files-are-written"></a>
 ### Where files are written
 
@@ -190,6 +199,8 @@ Your frontend may only pass a number for `page`, and one of the post's statuses 
 ```ts
 index({ query: { page: 2, status: PostStatus.Published } });
 ```
+
+You may also call `index()` because `page` has a default and `status` is optional. If a query field is required, you must pass it in `query` or use `mergeQuery` to keep its value from an existing URL. TypeScript can't check which fields that URL contains.
 
 <a name="forms"></a>
 ### Forms
@@ -335,6 +346,10 @@ const form = useForm<Input<typeof store>>({ title: "", tags: [] });
 form.submit(store());
 ```
 
+Wayfinder includes fields that [validation](validation.md) reads even when your struct doesn't store them. For example, `#[validate(required, confirmed)]` on `email` makes both `email` and `email_confirmation` required. Laravel checks that the email addresses match when you submit the form.
+
+A `required` rule on an `Option<String>` field makes it a `string` in the form. You may still omit a `Sometimes` field. Laravel evaluates conditional rules such as `required_if` when it receives the request.
+
 <a name="page-props-and-other-data"></a>
 ## Page props and other data
 
@@ -369,6 +384,8 @@ export default function Show({ post, canEdit }: ShowProps) {
 ```
 
 We suggest naming each props struct after its handler, such as `IndexProps` or `ShowProps`, and keeping it next to the handler. When several handlers render the same page, such as `create` and `edit` sharing a form, name it after the page instead, such as `PostFormProps`. The same works for any other data your frontend receives: add `Wayfinder` next to `Serialize`, and the type is written next to where you define it.
+
+If you [paginate](pagination.md) your posts, a `posts: Paginator<Post>` field gives you `posts.data` as `Post[]`, along with the page numbers, links, and total. `SimplePaginator` and `CursorPaginator` also keep the item type and include only the fields each paginator sends.
 
 When Laravel can't describe a field's type, Wayfinder writes `unknown`. If your type implements `Serialize` by hand, you may describe the value it writes. For example, a price that serializes as a whole number of cents uses `Type::Integer`:
 
@@ -450,6 +467,8 @@ useEcho(postChannel(post), "PostPublished", (event) => {
     console.log(event.post.title);
 });
 ```
+
+An HTTP route can use a slug like `café`, but a channel parameter can only contain ASCII letters, digits, or `_`, `-`, `=`, `@`, `,`, and `;`. A dot separates channel segments. The helper throws if a parameter breaks these rules or the channel name exceeds 200 bytes including its prefix. If your slugs may contain other characters, use `posts.{id}` and `Params<u64>` in your channel callback, pass `post.id` to the helper, and broadcast on the same ID.
 
 Each event that lists its channels in `#[event(broadcast(..))]` has a type for its payload, written next to your other types, such as `@/wayfinder/events`. The type follows the same rules as the payload itself, so it has the event's `pub` fields, renamed with `#[event(rename = "..")]` and without those marked `#[event(skip)]`.
 

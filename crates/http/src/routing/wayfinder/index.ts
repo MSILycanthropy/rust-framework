@@ -27,7 +27,7 @@ export type RouteFormDefinition<TMethod extends "get" | "post"> = {
 
 /** Pass the page URL explicitly so the server and browser generate the same links. */
 export type RouteQueryOptions<TQuery = QueryParams> =
-    | { query?: TQuery; mergeQuery?: never; from?: never }
+    | (({} extends TQuery ? { query?: TQuery } : { query: TQuery }) & { mergeQuery?: never; from?: never })
     | { mergeQuery: Partial<TQuery>; from: string; query?: never };
 
 const queryValue = (value: QueryParamValue): string => {
@@ -139,7 +139,20 @@ export const channelSegment = (value: unknown, name: string): string => {
         throw new Error(`Missing channel parameter "${name}". Unable to generate a channel name.`);
     }
 
-    return String(value);
+    const segment = String(value);
+    if (/[^a-zA-Z0-9_=@,;-]/.test(segment)) {
+        throw new Error(`Channel parameter "${name}" must be one segment containing only ASCII letters, digits, or _ - = @ , ;.`);
+    }
+
+    return segment;
+};
+
+export const channelName = <T extends string>(name: T, prefix: "private-" | "presence-"): T => {
+    if (prefix.length + name.length > 200) {
+        throw new Error(`Channel names may contain at most 200 bytes including the "${prefix}" prefix.`);
+    }
+
+    return name;
 };
 
 /**

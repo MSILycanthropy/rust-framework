@@ -333,7 +333,14 @@ macro_rules! list {
     };
 }
 
-list!(Vec<T>, VecDeque<T>, HashSet<T>, BTreeSet<T>, indexmap::IndexSet<T>);
+list!(
+    &'static [T],
+    Vec<T>,
+    VecDeque<T>,
+    HashSet<T>,
+    BTreeSet<T>,
+    indexmap::IndexSet<T>
+);
 
 impl<T: Describe, const N: usize> Describe for [T; N] {
     fn describe(types: &mut Types) -> Type {

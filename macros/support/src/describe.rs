@@ -17,6 +17,10 @@ pub struct Options {
     /// The type is request input, which Serde deserializes: fields that may be left out, such as
     /// an `Option` or a field with `#[serde(default)]`, are optional.
     pub input: bool,
+    /// Input fields with an unconditional `required` rule.
+    pub required: Vec<Ident>,
+    /// Input fields whose `confirmed` rule reads a second value from the request.
+    pub confirmed: Vec<Ident>,
     /// Model relation fields, which the JSON has only when they're loaded, by their idents.
     pub relations: Vec<Ident>,
     /// More items to expand when the `wayfinder` feature is on, such as the handler arguments
@@ -296,11 +300,16 @@ fn shape<'a>(
             .rename
             .clone()
             .unwrap_or_else(|| rename(&rust, container.rename_all.as_deref(), Case::Field));
-        let optional = sometimes_inner(ty).is_some()
+        let required = options.required.contains(ident);
+        let sometimes = sometimes_inner(ty);
+        let optional = sometimes.is_some()
             || serde.skip_if
-            || (options.input && (serde.default || container.default || option_inner(ty).is_some()));
+            || (options.input && !required && (serde.default || container.default || option_inner(ty).is_some()));
         let described = if serde.custom {
             quote!(::laravel::wayfinder::Type::Unknown)
+        } else if required {
+            let ty = sometimes.unwrap_or(ty);
+            describe(option_inner(ty).unwrap_or(ty))
         } else {
             describe(ty)
         };
@@ -313,6 +322,15 @@ fn shape<'a>(
                 docs: #docs,
             });
         });
+        if options.confirmed.contains(ident) {
+            let confirmation = format!("{name}_confirmation");
+            pushes.push(quote! {
+                __fields.push(::laravel::wayfinder::Field {
+                    optional: #optional,
+                    ..::laravel::wayfinder::Field::required(#confirmation, #described)
+                });
+            });
+        }
     }
 
     if !flatten {

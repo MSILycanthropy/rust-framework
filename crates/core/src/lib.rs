@@ -57,6 +57,7 @@ pub mod wayfinder;
 
 #[doc(hidden)]
 pub use inventory as __inventory;
+pub use laravel_rust_macros::Wayfinder;
 
 /// Expand to the items when the `wayfinder` feature is on, and to nothing otherwise, so macros
 /// can always describe their types for `wayfinder:generate`.

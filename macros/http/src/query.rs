@@ -7,7 +7,6 @@ use syn::{Fields, ItemStruct, Meta, MetaNameValue};
 use crate::syntax::{NoArguments, serde_default, sometimes_inner};
 
 pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenStream> {
-    let description_options = crate::syntax::describe::take(&mut item)?;
     let Fields::Named(fields) = &mut item.fields else {
         return Err(syn::Error::new_spanned(
             &item.ident,
@@ -98,30 +97,18 @@ pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenS
             }
         }
     });
-    let describe = if crate::syntax::describe::derived(&item.attrs) {
-        let extra = extra.unwrap_or_default();
-        quote!(::laravel::__wayfinder! { #extra })
-    } else {
-        crate::syntax::describe::expand(
-            &item.clone().into(),
-            &crate::syntax::describe::Options {
-                input: true,
-                extra: extra.unwrap_or_default(),
-                ..description_options
-            },
-        )?
-    };
+    let validate = crate::input::validate_derive(&item);
 
     Ok(quote! {
         #[derive(
             ::laravel::validation::__private::serde::Deserialize,
-            ::laravel::validation::Validate,
+            #validate,
             ::laravel::validation::__private::QueryInput,
         )]
         #[serde(crate = "::laravel::validation::__private::serde")]
         #item
         #defaults_impl
-        #describe
+        ::laravel::__wayfinder! { #extra }
     })
 }
 

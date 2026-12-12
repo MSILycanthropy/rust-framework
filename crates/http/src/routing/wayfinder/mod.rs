@@ -95,7 +95,7 @@ pub fn generate(table: &RouteTable, base_path: &Path) -> Result<Vec<File>, Strin
         let file = files.entry(path.clone()).or_default();
         let specs: Vec<_> = routes
             .into_iter()
-            .map(|(route, signature)| Spec::of(route, signature, |ty| ts.render(ty, &path, &mut file.imports)))
+            .map(|(route, signature)| Spec::of(route, signature, &types, |ty| ts.render(ty, &path, &mut file.imports)))
             .collect();
         write_handler(&mut file.body, name, &format!("{module}::{name}"), &specs);
         file.exports.push(safe(name));

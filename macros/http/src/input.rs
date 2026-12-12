@@ -34,7 +34,6 @@ impl Parse for Input {
 }
 
 pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStream> {
-    let description_options = crate::syntax::describe::take(&mut item)?;
     let Fields::Named(fields) = &mut item.fields else {
         return Err(syn::Error::new_spanned(
             &item.ident,
@@ -49,18 +48,7 @@ pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStr
             }
         }
     }
-    // A JSON column that requests also fill is described by its column's derive...
-    let describe = if crate::syntax::describe::derived(&item.attrs) {
-        TokenStream::new()
-    } else {
-        crate::syntax::describe::expand(
-            &item.clone().into(),
-            &crate::syntax::describe::Options {
-                input: true,
-                ..description_options
-            },
-        )?
-    };
+    let validate = validate_derive(&item);
     let arguments = item.generics.params.is_empty().then(|| {
         let name = &item.ident;
         quote! {
@@ -84,13 +72,22 @@ pub(crate) fn expand(input: Input, mut item: ItemStruct) -> syn::Result<TokenStr
         .map(|model| quote!(#[derive(::laravel::model::Fill)] #[fills(#model)]));
 
     Ok(quote! {
-        #[derive(::laravel::validation::__private::serde::Deserialize, ::laravel::validation::Validate)]
+        #[derive(::laravel::validation::__private::serde::Deserialize, #validate)]
         #[serde(crate = "::laravel::validation::__private::serde")]
         #fill
         #item
-        #describe
         #arguments
     })
+}
+
+/// Let the validation derive describe form and query fields unless another derive, such as
+/// `db::Json` on a column that requests also fill, already describes this struct.
+pub(crate) fn validate_derive(item: &ItemStruct) -> TokenStream {
+    if crate::syntax::describe::derived(&item.attrs) {
+        quote!(::laravel::validation::Validate)
+    } else {
+        quote!(::laravel::validation::__private::ValidateInput)
+    }
 }
 
 #[cfg(test)]
