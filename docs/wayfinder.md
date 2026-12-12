@@ -177,7 +177,10 @@ const { url } = usePage(); // "/posts?status=live&page=1"
 
 index.url({ query: { page: 2 } }); // "/posts?page=2"
 index.url({ from: url, mergeQuery: { page: 3 } }); // "/posts?status=live&page=3"
+index.url({ from: url, mergeQuery: { status: null } }); // "/posts?page=1"
 ```
+
+To remove an optional filter, pass `null` in `mergeQuery`. Leaving the field out or passing `undefined` keeps its current value.
 
 When the handler reads its [query string](requests.md#query-string-input) with `Query`, TypeScript checks the values you pass. For example, given this handler:
 

@@ -25,10 +25,15 @@ export type RouteFormDefinition<TMethod extends "get" | "post"> = {
     method: TMethod;
 };
 
+/** An omitted or undefined field keeps its value. Only optional fields can be cleared. */
+type QueryChanges<T> = {
+    [K in keyof T]?: T[K] | undefined | ({} extends Pick<T, K> ? null : never);
+};
+
 /** Pass the page URL explicitly so the server and browser generate the same links. */
 export type RouteQueryOptions<TQuery = QueryParams> =
     | (({} extends TQuery ? { query?: TQuery } : { query: TQuery }) & { mergeQuery?: never; from?: never })
-    | { mergeQuery: Partial<TQuery>; from: string; query?: never };
+    | { mergeQuery: QueryChanges<TQuery>; from: string; query?: never };
 
 const queryValue = (value: QueryParamValue): string => {
     if (value === true) {
@@ -66,6 +71,9 @@ export const queryParams = <TQuery>(options?: RouteQueryOptions<TQuery>, method?
         ? new URLSearchParams()
         : new URL(options.from, "https://localhost").searchParams;
     for (const [key, value] of Object.entries(options?.query ?? options?.mergeQuery ?? {})) {
+        if (value === undefined) {
+            continue;
+        }
         if (options?.from !== undefined) {
             const stale: string[] = [];
             params.forEach((_, existing) => {
