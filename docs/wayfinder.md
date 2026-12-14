@@ -13,6 +13,7 @@
     - [Which handlers are included](#which-handlers-are-included)
 - [Models and enums](#models-and-enums)
 - [Form input](#form-input)
+- [Responses](#responses)
 - [Page props and other data](#page-props-and-other-data)
     - [Shared data](#shared-data)
 - [Broadcasting](#broadcasting)
@@ -352,6 +353,35 @@ form.submit(store());
 Wayfinder includes fields that [validation](validation.md) reads even when your struct doesn't store them. For example, `#[validate(required, confirmed)]` on `email` makes both `email` and `email_confirmation` required. Laravel checks that the email addresses match when you submit the form.
 
 A `required` rule on an `Option<String>` field makes it a `string` in the form. You may still omit a `Sometimes` field. Laravel evaluates conditional rules such as `required_if` when it receives the request.
+
+<a name="responses"></a>
+## Responses
+
+Wayfinder can also type what a handler sends back. The router doesn't know a handler's return type, so call `handlers!` once in your crate's root, such as `src/main.rs`:
+
+```rust
+laravel::wayfinder::handlers!();
+```
+
+It reads the async functions under `crate::http::handlers`. If yours live somewhere else, name the module, like `handlers!(crate::api::handlers)`. Now a handler like this:
+
+```rust
+pub async fn store(Params(post): Params<u64>, Valid(input): Valid<NewComment>) -> Result<Created<Comment>> {
+    // ...
+}
+```
+
+gets its response type on the route, which you can read with `Output<typeof store>`:
+
+```ts
+import type { Output } from "@/wayfinder";
+import { store } from "@/wayfinder/http/handlers/comments";
+
+const response = await fetch(store(1).url, { method: "post", body: JSON.stringify({ body: "hi" }) });
+const comment: Output<typeof store> = await response.json();
+```
+
+`Json<T>` and `Created<T>` send `T`, text responses send a `string`, files send a `Blob`, and redirects, views, Inertia pages and `NoContent` send nothing. `Result<T, E>` and tuples like `(StatusCode, T)` send what `T` does. Any other return type is `unknown`, unless it implements `laravel::wayfinder::Responds`.
 
 <a name="page-props-and-other-data"></a>
 ## Page props and other data

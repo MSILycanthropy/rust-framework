@@ -4,6 +4,7 @@ use super::super::pattern::{Segment, encode_text};
 use super::super::router::ANY;
 use super::super::signature::{Parameter, Signature};
 use super::super::{ChannelInfo, RouteInfo};
+use super::handlers::Response;
 use super::typescript::{Module, TypeScript, key, literal};
 use crate::wayfinder::Type;
 
@@ -142,10 +143,19 @@ impl<'a> Route<'a> {
             .as_ref()
             .map(&mut render)
             .unwrap_or_else(|| "__wayfinder.QueryParams".to_owned());
-        let input = signature
-            .input
-            .as_ref()
-            .map_or_else(String::new, |ty| format!(", {}", render(ty)));
+        let input = signature.input.as_ref().map(&mut render);
+        let response = match &signature.response {
+            Some(Response::Json(ty)) => Some(render(ty)),
+            Some(Response::Text) => Some("string".to_owned()),
+            Some(Response::Empty | Response::Visit) => Some("void".to_owned()),
+            Some(Response::Binary) => Some("Blob".to_owned()),
+            None => None,
+        };
+        let types = match (input, response) {
+            (None, None) => String::new(),
+            (Some(input), None) => format!(", {input}"),
+            (input, Some(response)) => format!(", {}, {response}", input.as_deref().unwrap_or("never")),
+        };
         let optional = if query_required { "" } else { "?" };
         let signature = format!("({args}options{optional}: __wayfinder.RouteQueryOptions<{query}>)");
         let _ = writeln!(
@@ -159,7 +169,7 @@ impl<'a> Route<'a> {
         for method in &self.methods {
             let _ = writeln!(
                 source,
-                r#"const {local}${method} = {signature}: __wayfinder.RouteDefinition<"{method}"{input}> => ({{
+                r#"const {local}${method} = {signature}: __wayfinder.RouteDefinition<"{method}"{types}> => ({{
     url: {local}$url({call}),
     method: "{method}",
 }});

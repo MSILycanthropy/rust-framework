@@ -133,3 +133,34 @@ pub use laravel_rust_http_macros::resource;
 /// }
 /// ```
 pub use laravel_rust_http_macros::debug_handler;
+
+/// Register what the handler at `$path` returns for `wayfinder:generate`, by reading its return
+/// type here, where it's concrete. `laravel::wayfinder::handlers!()` writes one for each handler.
+/// It compiles whatever the handler returns: a type without
+/// [`Responds`](crate::routing::wayfinder::handlers::Responds) is an `unknown` response.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wayfinder_site {
+    ($path:path) => {
+        $crate::__wayfinder! {
+            const _: () = {
+                #[allow(unused_imports)]
+                use $crate::routing::wayfinder::handlers::__private::{ByTrait as _, Unknown as _};
+
+                fn respond(
+                    types: &mut $crate::wayfinder::Types,
+                ) -> ::core::option::Option<$crate::routing::wayfinder::handlers::Response> {
+                    let out = $crate::routing::wayfinder::handlers::__private::output(&$path);
+                    (&&out).__respond(types)
+                }
+
+                $crate::__inventory::submit! {
+                    $crate::routing::wayfinder::handlers::__Site {
+                        handler: || $crate::routing::wayfinder::handlers::__private::type_id_of(&$path),
+                        respond,
+                    }
+                }
+            };
+        }
+    };
+}

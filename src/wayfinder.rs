@@ -39,3 +39,30 @@ pub mod __input {
         }
     }
 }
+
+/// What a handler's return type tells `wayfinder:generate` about its routes.
+#[cfg(feature = "wayfinder")]
+#[doc(inline)]
+pub use laravel_http::routing::wayfinder::handlers::{Responds, Response};
+
+#[doc(hidden)]
+pub use laravel_http::__wayfinder_site as __site;
+
+/// Register what the crate's handlers return, so each route's TypeScript says what it sends back.
+/// Call it once, in the crate that defines the handlers:
+///
+/// ```ignore
+/// laravel::wayfinder::handlers!();
+/// ```
+///
+/// It reads the crate's source for each async function in `crate::http::handlers` and the modules
+/// under it, and registers the ones that the crate's root can name: `pub` or `pub(crate)`
+/// functions, in modules that are too. For handlers in another module, name it:
+///
+/// ```ignore
+/// laravel::wayfinder::handlers!(crate::api::handlers);
+/// ```
+///
+/// A registration compiles whatever the handler returns. A type without [`Responds`] leaves the
+/// route's response `unknown`. Without the `wayfinder` feature, it registers nothing.
+pub use laravel_rust_http_macros::handlers;

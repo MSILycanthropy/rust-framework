@@ -9,16 +9,22 @@ export type QueryParams = {
 export type Method = "get" | "head" | "post" | "put" | "patch" | "delete" | "options" | "trace" | "connect";
 
 declare const input: unique symbol;
+declare const output: unique symbol;
 
-export type RouteDefinition<TMethod extends Method, TInput = never> = {
+export type RouteDefinition<TMethod extends Method, TInput = never, TOutput = unknown> = {
     url: string;
     method: TMethod;
     readonly [input]?: TInput;
+    readonly [output]?: TOutput;
 };
 
 /** The fields accepted by the handler, for example `useForm<Input<typeof posts.store>>()`. */
-export type Input<T extends (...args: never[]) => RouteDefinition<Method, unknown>> =
-    ReturnType<T> extends RouteDefinition<Method, infer TInput> ? TInput : never;
+export type Input<T extends (...args: never[]) => RouteDefinition<Method, unknown, unknown>> =
+    ReturnType<T> extends RouteDefinition<Method, infer TInput, unknown> ? TInput : never;
+
+/** What the handler sends back, for example `const post: Output<typeof posts.show> = await response.json()`. */
+export type Output<T extends (...args: never[]) => RouteDefinition<Method, unknown, unknown>> =
+    ReturnType<T> extends RouteDefinition<Method, unknown, infer TOutput> ? TOutput : never;
 
 export type RouteFormDefinition<TMethod extends "get" | "post"> = {
     action: string;

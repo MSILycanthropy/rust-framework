@@ -1,6 +1,7 @@
 //! Generate TypeScript from the application's route table and type descriptions.
 
 mod files;
+pub mod handlers;
 mod routes;
 mod typescript;
 

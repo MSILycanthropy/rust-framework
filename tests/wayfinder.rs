@@ -371,6 +371,61 @@ mod handlers {
         pub async fn webhook() -> &'static str {
             ""
         }
+
+        #[derive(serde::Serialize, Wayfinder)]
+        pub struct Comment {
+            pub id: u64,
+            pub body: String,
+        }
+
+        pub async fn comments(Params(_post): Params<u64>) -> laravel::http::Json<Vec<Comment>> {
+            laravel::http::Json(Vec::new())
+        }
+
+        pub async fn comment(
+            Params(_post): Params<u64>,
+            Valid(_input): Valid<NewPost>,
+        ) -> laravel::Result<laravel::http::Created<Comment>> {
+            Ok(laravel::http::Created(Comment {
+                id: 1,
+                body: String::new(),
+            }))
+        }
+
+        pub async fn forget() -> laravel::http::NoContent {
+            laravel::http::NoContent
+        }
+
+        /// A response that doesn't implement `Responds`.
+        pub struct Teapot;
+
+        impl laravel::http::IntoResponse for Teapot {
+            fn into_response(self) -> laravel::http::Response {
+                laravel::http::StatusCode::IM_A_TEAPOT.into_response()
+            }
+        }
+
+        pub async fn teapot() -> Teapot {
+            Teapot
+        }
+
+        /// Not a handler, but `handlers!` registers every async function it can name, so its
+        /// registration must still compile.
+        #[allow(dead_code)]
+        pub async fn helper(_name: &str, _count: &mut u32) -> usize {
+            0
+        }
+
+        // What `laravel::wayfinder::handlers!()` writes for each async function...
+        laravel::wayfinder::__site!(crate::handlers::posts::show);
+        laravel::wayfinder::__site!(crate::handlers::posts::store);
+        laravel::wayfinder::__site!(crate::handlers::posts::comments);
+        laravel::wayfinder::__site!(crate::handlers::posts::comment);
+        laravel::wayfinder::__site!(crate::handlers::posts::forget);
+        laravel::wayfinder::__site!(crate::handlers::posts::teapot);
+        laravel::wayfinder::__site!(crate::handlers::posts::helper);
+        // A handler registered twice is described once.
+        laravel::wayfinder::__site!(crate::handlers::posts::comment);
     }
 }
 
@@ -466,6 +521,10 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
                 route.delete("/everything", posts::delete);
                 route.post("/webhook", posts::webhook);
                 route.get("/closure", async || "");
+                route.get("/posts/{post}/comments", posts::comments);
+                route.post("/posts/{post}/comments", posts::comment);
+                route.delete("/session", posts::forget);
+                route.get("/teapot", posts::teapot);
             });
             routing.channels(channels::routes);
         })
@@ -485,12 +544,33 @@ async fn route_functions_use_the_parameter_query_and_input_types_from_the_handle
     assert!(posts.contains("options?: __wayfinder.RouteQueryOptions<PostFilters>"));
     assert!(posts.contains("(options: __wayfinder.RouteQueryOptions<Lookup>"));
     assert!(posts.contains(" | undefined, options: __wayfinder.RouteQueryOptions<Lookup>"));
-    assert!(posts.contains(r#"RouteDefinition<"post", NewPost>"#));
+    assert!(posts.contains(r#"RouteDefinition<"post", NewPost, string>"#));
     assert!(posts.contains(r#"RouteDefinition<"put", NewPost>"#));
 
     assert!(posts.contains(r#"import type { NewPost, PostFilters } from "../http";"#));
     assert!(posts.contains(r#"import * as __wayfinder from "../index";"#));
     assert!(posts.contains("export type ArchiveParams = {\n    year: number | null;\n    month: number | null;\n};"));
+}
+
+#[tokio::test]
+async fn registered_handlers_type_what_their_routes_send_back() {
+    let posts = module("handlers/posts").await;
+
+    assert!(posts.contains(r#"RouteDefinition<"get", never, Comment[]>"#), "{posts}");
+    assert!(
+        posts.contains(r#"RouteDefinition<"post", NewPost, Comment>"#),
+        "{posts}"
+    );
+    assert!(posts.contains(r#"RouteDefinition<"delete", never, void>"#), "{posts}");
+    assert!(posts.contains(r#"RouteDefinition<"get", never, string>"#), "{posts}");
+    assert!(
+        posts.contains("export type Comment = {\n    id: number;\n    body: string;\n};"),
+        "{posts}"
+    );
+    // A handler that `handlers!` didn't register, or whose response isn't described, keeps the
+    // default...
+    assert!(posts.contains(r#"teapot$get = (options?: __wayfinder.RouteQueryOptions<__wayfinder.QueryParams>): __wayfinder.RouteDefinition<"get">"#), "{posts}");
+    assert!(posts.contains(r#"RouteDefinition<"put", NewPost>"#), "{posts}");
 }
 
 #[tokio::test]

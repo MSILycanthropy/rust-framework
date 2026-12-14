@@ -4,6 +4,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 
 use super::pattern::Segment;
+use super::wayfinder::handlers::{__Site, Response};
 use super::{ChannelInfo, Params, RouteInfo};
 use crate::wayfinder::{__Argument, __Role, Describe, Type, Types};
 
@@ -12,6 +13,8 @@ pub(super) struct Signature {
     pub parameters: Vec<Parameter>,
     pub query: Option<Type>,
     pub input: Option<Type>,
+    /// What the handler sends back, when `handlers!` registered it and its type says.
+    pub response: Option<Response>,
 }
 
 pub(super) struct Parameter {
@@ -21,17 +24,24 @@ pub(super) struct Parameter {
     pub model_key: Option<&'static str>,
 }
 
-pub(super) struct Extractors(HashMap<TypeId, &'static __Argument>);
+pub(super) struct Extractors {
+    arguments: HashMap<TypeId, &'static __Argument>,
+    sites: HashMap<TypeId, &'static __Site>,
+}
 
 impl Extractors {
     pub fn registered() -> Self {
-        let mut extractors = HashMap::new();
+        let mut arguments = HashMap::new();
         for argument in inventory::iter::<__Argument> {
             for &id in (argument.extractors)() {
-                extractors.insert(id, argument);
+                arguments.insert(id, argument);
             }
         }
-        Self(extractors)
+        let sites = inventory::iter::<__Site>
+            .into_iter()
+            .map(|site| ((site.handler)(), site))
+            .collect();
+        Self { arguments, sites }
     }
 
     pub fn route(&self, route: &RouteInfo, types: &mut Types) -> Signature {
@@ -40,7 +50,12 @@ impl Extractors {
             let param = Segment::parse(segment).placeholder?;
             Some((param.name, param.field, param.optional))
         });
-        self.describe(&route.extractors, domain.chain(path), types)
+        let mut signature = self.describe(&route.extractors, domain.chain(path), types);
+        signature.response = route
+            .handler_type
+            .and_then(|handler| self.sites.get(&handler))
+            .and_then(|site| (site.respond)(types));
+        signature
     }
 
     pub fn channel(&self, channel: &ChannelInfo, types: &mut Types) -> Vec<Parameter> {
@@ -57,7 +72,7 @@ impl Extractors {
         let mut signature = Signature::default();
         let mut bindings = Vec::new();
         let mut params = Vec::new();
-        for argument in ids.iter().filter_map(|id| self.0.get(id)) {
+        for argument in ids.iter().filter_map(|id| self.arguments.get(id)) {
             match (argument.describe)(types) {
                 __Role::Query(ty) => signature.query = Some(ty),
                 __Role::Input(ty) => signature.input = Some(ty),

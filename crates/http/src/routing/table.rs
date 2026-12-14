@@ -184,6 +184,10 @@ pub struct RouteInfo {
     #[cfg(feature = "wayfinder")]
     #[serde(skip)]
     pub(super) application: Option<&'static str>,
+    /// The type of the route's handler, which finds what `handlers!` registered for it.
+    #[cfg(feature = "wayfinder")]
+    #[serde(skip)]
+    pub(super) handler_type: Option<TypeId>,
 }
 
 /// The application's routes, including fallbacks, from
@@ -244,6 +248,8 @@ impl RouteTable {
             extractors: Arc::clone(&route.extractors),
             #[cfg(feature = "wayfinder")]
             application: route.target.handler().and(route.application),
+            #[cfg(feature = "wayfinder")]
+            handler_type: route.target.handler().map(|handler| handler.type_id()),
             middleware: group_middleware
                 .names()
                 .chain(route.middleware.names())
