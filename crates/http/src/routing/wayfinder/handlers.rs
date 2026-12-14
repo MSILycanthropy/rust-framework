@@ -74,7 +74,8 @@ impl<T: Describe> Responds for crate::http::Created<T> {
     }
 }
 
-/// `(StatusCode, R)` and the other tuples that add parts to a response send what `R` does.
+/// `(StatusCode, R)` and the other tuples that add parts to a response send what `R` does, up to
+/// the sixteen parts that [`IntoResponse`](crate::http::IntoResponse) takes.
 macro_rules! parts {
     ($($part:ident),*) => {
         impl<$($part,)* R: Responds> Responds for ($($part,)* R,) {
@@ -90,6 +91,18 @@ parts!(T1);
 parts!(T1, T2);
 parts!(T1, T2, T3);
 parts!(T1, T2, T3, T4);
+parts!(T1, T2, T3, T4, T5);
+parts!(T1, T2, T3, T4, T5, T6);
+parts!(T1, T2, T3, T4, T5, T6, T7);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
+parts!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16);
 
 macro_rules! responds {
     ($kind:ident: $($(#[$cfg:meta])* $ty:ty),* $(,)?) => {

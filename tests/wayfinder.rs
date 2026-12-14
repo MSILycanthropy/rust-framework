@@ -392,6 +392,51 @@ mod handlers {
             }))
         }
 
+        /// The most parts a response takes: a status, fifteen more, and the body.
+        pub async fn decorated() -> (
+            laravel::http::StatusCode,
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            [(&'static str, &'static str); 1],
+            laravel::http::Json<Comment>,
+        ) {
+            let header = [("x-part", "1")];
+            (
+                laravel::http::StatusCode::OK,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                header,
+                laravel::http::Json(Comment {
+                    id: 1,
+                    body: String::new(),
+                }),
+            )
+        }
+
         pub async fn forget() -> laravel::http::NoContent {
             laravel::http::NoContent
         }
@@ -421,6 +466,7 @@ mod handlers {
         laravel::wayfinder::__site!(crate::handlers::posts::store);
         laravel::wayfinder::__site!(crate::handlers::posts::comments);
         laravel::wayfinder::__site!(crate::handlers::posts::comment);
+        laravel::wayfinder::__site!(crate::handlers::posts::decorated);
         laravel::wayfinder::__site!(crate::handlers::posts::forget);
         laravel::wayfinder::__site!(crate::handlers::posts::teapot);
         laravel::wayfinder::__site!(crate::handlers::posts::helper);
@@ -524,6 +570,7 @@ fn generated_app(base_path: &std::path::Path) -> laravel::Application {
                 route.get("/posts/{post}/comments", posts::comments);
                 route.post("/posts/{post}/comments", posts::comment);
                 route.delete("/session", posts::forget);
+                route.put("/decorated", posts::decorated);
                 route.get("/teapot", posts::teapot);
             });
             routing.channels(channels::routes);
@@ -562,6 +609,7 @@ async fn registered_handlers_type_what_their_routes_send_back() {
         "{posts}"
     );
     assert!(posts.contains(r#"RouteDefinition<"delete", never, void>"#), "{posts}");
+    assert!(posts.contains(r#"RouteDefinition<"put", never, Comment>"#), "{posts}");
     assert!(posts.contains(r#"RouteDefinition<"get", never, string>"#), "{posts}");
     assert!(
         posts.contains("export type Comment = {\n    id: number;\n    body: string;\n};"),
